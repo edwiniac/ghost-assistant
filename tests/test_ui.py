@@ -22,9 +22,13 @@ def qapp():
 
 @pytest.fixture
 def ghost_window(qapp):
-    from src.ui_shell import GhostWindow
-    win = GhostWindow()
+    from src.ui_shell import GhostWindow, _ScreenShareMonitor
+    from unittest.mock import patch
+    # Patch the monitor so it never spawns a real background thread in tests
+    with patch.object(_ScreenShareMonitor, "start"):
+        win = GhostWindow()
     yield win
+    win._monitor.stop = lambda: None   # prevent wait() on a never-started thread
     win.close()
 
 
@@ -187,3 +191,122 @@ class TestMarkdownHelper:
     def test_plain_text_passes_through(self, ghost_window):
         html = ghost_window._markdown_to_html("hello world")
         assert "hello world" in html
+
+    def test_code_block_rendered(self, ghost_window):
+        html = ghost_window._markdown_to_html("```python\nprint('hi')\n```")
+        assert "<pre" in html
+        assert "print" in html
+
+    def test_inline_code_rendered(self, ghost_window):
+        html = ghost_window._markdown_to_html("use `len(x)` here")
+        assert "<code" in html
+        assert "len(x)" in html
+
+
+# ---------------------------------------------------------------------------
+# Screen-share auto-hide
+# ---------------------------------------------------------------------------
+
+class TestScreenShareAutoHide:
+
+    def test_sharing_signal_hides_window(self, ghost_window, qapp):
+        ghost_window.show()
+        qapp.processEvents()
+        assert ghost_window.isVisible()
+
+        # Simulate monitor detecting screen share
+        ghost_window._on_sharing_changed(True)
+        qapp.processEvents()
+
+        assert not ghost_window.isVisible()
+        assert ghost_window._hidden_by_sharing is True
+
+    def test_sharing_stopped_restores_window(self, ghost_window, qapp):
+        ghost_window.show()
+        qapp.processEvents()
+
+        ghost_window._on_sharing_changed(True)
+        qapp.processEvents()
+        assert not ghost_window.isVisible()
+
+        ghost_window._on_sharing_changed(False)
+        qapp.processEvents()
+
+        assert ghost_window.isVisible()
+        assert ghost_window._hidden_by_sharing is False
+
+    def test_sharing_stopped_respects_user_hidden(self, ghost_window, qapp):
+        """If the user manually hid the window, sharing end should NOT show it."""
+        ghost_window.show()
+        qapp.processEvents()
+
+        # User manually hides
+        ghost_window._user_hidden = True
+        ghost_window.hide()
+        qapp.processEvents()
+
+        # Screen share cycle
+        ghost_window._on_sharing_changed(True)
+        ghost_window._on_sharing_changed(False)
+        qapp.processEvents()
+
+        # Should still be hidden (user chose to hide it)
+        assert not ghost_window.isVisible()
+
+    def test_share_badge_visible_during_sharing(self, ghost_window, qapp):
+        ghost_window._on_sharing_changed(True)
+        qapp.processEvents()
+        # isVisible() checks parent chain — parent is auto-hidden.
+        # Show parent directly to verify the badge's explicit visibility was set.
+        ghost_window.show()
+        qapp.processEvents()
+        assert ghost_window._share_badge.isVisible()
+
+    def test_share_badge_hidden_after_sharing_ends(self, ghost_window, qapp):
+        ghost_window._on_sharing_changed(True)
+        ghost_window._on_sharing_changed(False)
+        qapp.processEvents()
+        assert not ghost_window._share_badge.isVisible()
+
+
+# ---------------------------------------------------------------------------
+# ScreenShareMonitor unit tests
+# ---------------------------------------------------------------------------
+
+class TestScreenShareMonitor:
+
+    def test_instantiates(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        m = _ScreenShareMonitor()
+        assert m is not None
+        m.stop = lambda: None
+
+    def test_check_x11_windows_returns_bool(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch
+        m = _ScreenShareMonitor()
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = "1234 N some-desktop Chrome"
+            result = m._check_x11_windows()
+            assert isinstance(result, bool)
+        m.stop = lambda: None
+
+    def test_check_x11_windows_detects_sharing(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "1234 N desktop Chrome – You are sharing your screen"
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_x11_windows() is True
+        m.stop = lambda: None
+
+    def test_check_x11_windows_no_false_positive(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "1234 N desktop Chrome – Google Meet\n5678 N terminal bash"
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_x11_windows() is False
+        m.stop = lambda: None
