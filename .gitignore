@@ -1,0 +1,12 @@
+config.yaml
+API.txt
+*.key
+*.secret
+logs/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+/tmp/ghost_screenshots/
+.env
+.env.*
