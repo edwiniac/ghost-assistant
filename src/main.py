@@ -28,7 +28,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-
 def _load_config(path: str = "config.yaml") -> dict:
     config_path = Path(path)
     if not config_path.exists():
@@ -74,6 +73,16 @@ def main() -> None:
     # Conversation history for the chat interface
     conversation_history: list[dict] = []
 
+    # Context from context/meeting_context.md (loaded once at startup)
+    _meeting_context = ""
+    _context_file = Path("context/meeting_context.md")
+    if _context_file.exists():
+        try:
+            _meeting_context = ai_brain.load_context(str(_context_file))
+            logger.info(f"Meeting context loaded: {len(_meeting_context)} chars")
+        except Exception as e:
+            logger.warning(f"Could not load meeting context: {e}")
+
     def _active_provider() -> str:
         return ai_cfg["provider"]
 
@@ -96,7 +105,24 @@ def main() -> None:
         executor.submit(_safe)
 
     def _dispatch_chat(user_message: str, image_b64=None) -> None:
-        """Handle a user-typed chat message."""
+        """Handle a user-typed chat message — check for special commands first."""
+        # Summarize shortcut
+        if user_message.strip().lower() in ("summarize", "summary", "/summarize"):
+            ghost.append_user_message(user_message)
+            ghost.set_status("Summarizing…")
+            transcript = audio.get_full_transcript()
+
+            def _sum_task():
+                result = _run_ai(
+                    ai_brain.summarize(transcript, context=_meeting_context)
+                )
+                meeting_logger.log_ai_response(result, _active_provider(), _active_model())
+                ghost.append_ai_message(result, label="SUMMARY")
+                ghost.set_status("Listening…")
+
+            _submit(_sum_task)
+            return
+
         ghost.append_user_message(user_message)
         ghost.set_status("Thinking…")
         transcript = audio.get_full_transcript()
@@ -108,25 +134,36 @@ def main() -> None:
                     transcript=transcript,
                     history=list(conversation_history),
                     image_b64=image_b64,
+                    context=_meeting_context,
                 )
             )
-            conversation_history.append({"role": "user", "content": user_message})
-            conversation_history.append({"role": "assistant", "content": result})
+            conversation_history.append({"role": "user",      "content": user_message})
+            conversation_history.append({"role": "assistant",  "content": result})
             meeting_logger.log_ai_response(result, _active_provider(), _active_model())
             ghost.append_ai_message(result)
             ghost.set_status("Listening…")
 
         _submit(_task)
 
-    def _dispatch_suggestions(transcript: str, image_b64=None, label: str = "GHOST", latest_chunk: str = "") -> None:
-        """Generate automatic suggestions (no user message)."""
+    def _dispatch_suggestions(
+        transcript: str,
+        image_b64=None,
+        label: str = "GHOST",
+        latest_chunk: str = "",
+    ) -> None:
+        """Generate automatic co-pilot suggestions (no user message)."""
         ghost.set_status("Thinking…")
 
         def _task():
             result = _run_ai(
-                ai_brain.get_suggestions(transcript, image_b64, latest_chunk=latest_chunk)
+                ai_brain.get_suggestions(
+                    transcript,
+                    image_b64,
+                    context=_meeting_context,
+                    latest_chunk=latest_chunk,
+                )
             )
-            # Suppress empty / filler responses
+            # Suppress empty / filler responses ("-" is the no-op signal)
             if not result or result.strip() == "-":
                 ghost.set_status("Listening…")
                 return
@@ -138,19 +175,22 @@ def main() -> None:
         _submit(_task)
 
     # ------------------------------------------------------------------
-    # 5. Audio transcript callback
+    # 5. Audio transcript callbacks
     # ------------------------------------------------------------------
+
+    def on_transcribing() -> None:
+        """Fired from AudioPipeline thread before each Whisper API call."""
+        ghost.set_status("Transcribing…")
 
     def on_transcript(text: str) -> None:
         """Called from AudioPipeline's background thread on each new chunk."""
-        logger.info(f"Transcript chunk: {text[:60]}…")
+        logger.info(f"Transcript chunk: {text[:80]}…")
         meeting_logger.log_transcript(text)
 
         full = audio.get_full_transcript()
         word_count = len(full.split())
         ghost.set_context_info(f"~{word_count} words")
 
-        # Fire on every non-empty chunk — no word-count gate
         _dispatch_suggestions(full, latest_chunk=text)
 
     # ------------------------------------------------------------------
@@ -160,6 +200,7 @@ def main() -> None:
         api_key=ai_cfg["openai"]["api_key"],
         buffer_seconds=config["audio"]["buffer_seconds"],
         on_transcript=on_transcript,
+        on_transcribing=on_transcribing,
     )
 
     # ------------------------------------------------------------------
@@ -195,8 +236,7 @@ def main() -> None:
             meeting_logger.log_transcript(text)
             full = audio.get_full_transcript()
             word_count = len(full.split())
-            ghost.set_context_info(f"~{word_count} words captured")
-            _last_suggestion_word_count[0] = word_count
+            ghost.set_context_info(f"~{word_count} words")
             _dispatch_suggestions(full)
         else:
             ghost.append_system_note("⚡ No audio in buffer.")
@@ -238,7 +278,7 @@ def main() -> None:
         meeting_logger.log_system("Session ended")
         app.quit()
 
-    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGINT,  _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
     # ------------------------------------------------------------------
@@ -247,7 +287,9 @@ def main() -> None:
     audio.start()
     ghost.show()
     ghost.set_status("Listening…")
-    ghost.append_system_note("Ghost is listening. Ask me anything about the meeting.")
+    ghost.append_system_note(
+        "Ghost is listening. Ask anything about the meeting, or type 'summarize'."
+    )
     meeting_logger.log_system("Ghost Assistant started")
     logger.info("Ghost Assistant running. Ctrl+Shift+Q to quit.")
 

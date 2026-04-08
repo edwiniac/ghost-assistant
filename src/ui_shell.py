@@ -3,6 +3,28 @@ Stealth overlay UI for Ghost Assistant.
 Chat-first interface: conversation history + input box.
 Always-on-top, frameless, off taskbar/Alt-Tab, never steals focus.
 All public methods are thread-safe via Qt signals.
+
+Screen-capture exclusion
+------------------------
+On X11/Cinnamon, the window is hidden from compositor-based screen capture
+(Chrome/Firefox PipeWire portal, XGetImage) by setting two X11 properties:
+
+  _NET_WM_BYPASS_COMPOSITOR = 1
+      Instructs the Muffin compositor to render this window to a direct
+      hardware overlay plane rather than its composited framebuffer.
+      Screen-share tools that capture the compositor's output won't see it;
+      your physical monitor will.
+
+  _NET_WM_STATE_SKIP_TASKBAR + _NET_WM_STATE_SKIP_PAGER
+      Belt-and-suspenders with Qt.WindowType.Tool — ensures the window
+      never appears in taskbar, pager, or window-picker dialogs.
+
+Implementation uses python-xlib when available (synchronous, no subprocess
+race conditions), falling back to xprop subprocess.
+
+Limitation: Tools that capture the raw DRM/KMS framebuffer (e.g. OBS
+Display Capture) will still see this window.  Mitigation: share a specific
+browser *window* instead of the whole screen.
 """
 
 import re
@@ -88,9 +110,19 @@ QLabel#context_label {
     font-size: 9px;
     padding: 1px 0;
 }
+QLabel#stealth_indicator {
+    color: #1a4a1a;
+    font-size: 9px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background-color: #0d1f0d;
+}
+QLabel#stealth_indicator[active="true"] {
+    color: #44aa44;
+    background-color: #0d2a0d;
+}
 """
 
-# HTML templates for chat bubbles
 _USER_MSG_HTML = """
 <div style="margin:6px 0; text-align:right;">
   <span style="display:inline-block; background:#1a3a5c; color:#c8e0f4;
@@ -117,11 +149,8 @@ _SYSTEM_NOTE_HTML = """
 
 def _md_to_inline_html(text: str) -> str:
     """Minimal markdown → HTML for inside chat bubbles."""
-    # Escape HTML first
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    # Bold
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-    # Bullet lines
     lines = text.split("\n")
     result: list[str] = []
     in_list = False
@@ -144,7 +173,6 @@ def _md_to_inline_html(text: str) -> str:
 
 
 class _ChatInput(QLineEdit):
-    """QLineEdit that emits submit_pressed on Enter."""
     submit_pressed = pyqtSignal()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -161,24 +189,22 @@ class GhostWindow(QMainWindow):
     All public methods are thread-safe.
     """
 
-    # Internal signals (thread → Qt main thread)
     _append_user_sig  = pyqtSignal(str)
-    _append_ai_sig    = pyqtSignal(str, str)   # (label, text)
+    _append_ai_sig    = pyqtSignal(str, str)
     _append_note_sig  = pyqtSignal(str)
     _status_sig       = pyqtSignal(str)
     _context_sig      = pyqtSignal(str)
     _toggle_sig       = pyqtSignal()
     _clear_sig        = pyqtSignal()
-    _set_input_sig    = pyqtSignal(str)
 
-    # Public signals
-    chat_submitted      = pyqtSignal(str)   # user typed a message and hit send
+    chat_submitted      = pyqtSignal(str)
     clear_requested     = pyqtSignal()
     visibility_toggled  = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
         self._drag_pos: Optional[QPoint] = None
+        self._stealth_active = False
         self._setup_window()
         self._build_ui()
         self._connect_signals()
@@ -190,34 +216,26 @@ class GhostWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def append_user_message(self, text: str) -> None:
-        """Add a user chat bubble. Safe from any thread."""
         self._append_user_sig.emit(text)
 
     def append_ai_message(self, text: str, label: str = "GHOST") -> None:
-        """Add an AI chat bubble. Safe from any thread."""
         self._append_ai_sig.emit(label, text)
 
     def append_system_note(self, text: str) -> None:
-        """Add a small centred system note. Safe from any thread."""
         self._append_note_sig.emit(text)
 
     def set_status(self, status: str) -> None:
-        """Update the bottom status label. Safe from any thread."""
         self._status_sig.emit(status)
 
     def set_context_info(self, text: str) -> None:
-        """Update the tiny context counter (e.g. '142 words captured'). Safe from any thread."""
         self._context_sig.emit(text)
 
     def toggle_visibility(self) -> None:
-        """Show/hide. Safe from any thread."""
         self._toggle_sig.emit()
 
     def clear_display(self) -> None:
-        """Clear chat history. Safe from any thread."""
         self._clear_sig.emit()
 
-    # Backward-compat alias used by orchestrator
     def update_response(self, text: str) -> None:
         self.append_ai_message(text)
 
@@ -252,23 +270,30 @@ class GhostWindow(QMainWindow):
         title.setObjectName("title")
         self._context_label = QLabel("")
         self._context_label.setObjectName("context_label")
+        self._stealth_label = QLabel("STEALTH")
+        self._stealth_label.setObjectName("stealth_indicator")
+        self._stealth_label.setToolTip(
+            "Green = bypass compositor active (hidden from screen share)\n"
+            "Dark = bypass not confirmed\n\n"
+            "If visible in screen share: share a specific browser window\n"
+            "instead of the whole screen."
+        )
         clear_btn = QPushButton("Clear")
         clear_btn.setFixedWidth(44)
         clear_btn.clicked.connect(self._on_clear_clicked)
         header.addWidget(title)
         header.addWidget(self._context_label)
         header.addStretch()
+        header.addWidget(self._stealth_label)
         header.addWidget(clear_btn)
         root.addLayout(header)
 
-        # ── Chat history ─────────────────────────────────────────────
         self._chat_view = QTextBrowser()
         self._chat_view.setReadOnly(True)
         self._chat_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._chat_view.setOpenExternalLinks(False)
         root.addWidget(self._chat_view, stretch=1)
 
-        # ── Input row ────────────────────────────────────────────────
         input_row = QHBoxLayout()
         input_row.setSpacing(4)
         self._chat_input = _ChatInput()
@@ -282,7 +307,6 @@ class GhostWindow(QMainWindow):
         input_row.addWidget(send_btn)
         root.addLayout(input_row)
 
-        # ── Status bar ───────────────────────────────────────────────
         self._status_label = QLabel("Ready")
         self._status_label.setObjectName("status")
         root.addWidget(self._status_label)
@@ -310,36 +334,91 @@ class GhostWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def showEvent(self, event) -> None:
-        """Apply screen-capture exclusion after the window is mapped in X11."""
+        """Apply screen-capture exclusion after the window is mapped."""
         super().showEvent(event)
-        # Delay slightly so the window is fully mapped before we touch its X11 id
-        QTimer.singleShot(250, self._apply_capture_exclusion)
+        # Give the WM time to map the window, then set X11 properties.
+        # 300 ms is enough for Muffin to process the MapNotify.
+        QTimer.singleShot(300, self._apply_capture_exclusion)
 
     def _apply_capture_exclusion(self) -> None:
         """
-        Tell the compositor to render this window directly to the display output,
-        bypassing the compositor's off-screen framebuffer.
+        Set X11 window properties to hide from compositor-based screen capture.
 
-        Effect: screen-sharing tools that capture via PipeWire / XComposite
-        (Chrome, Firefox, Zoom on Linux with portal) will NOT see this window,
-        but you will see it on your physical display.
+        Primary strategy: python-xlib (synchronous, no subprocess race).
+        Fallback strategy: xprop subprocess.
 
-        Limitation: tools that capture the raw DRM/KMS framebuffer (e.g. OBS
-        with a display capture source) will still see it.  In that case, share
-        a specific *window* rather than the whole screen instead.
+        Properties set:
+          _NET_WM_BYPASS_COMPOSITOR = 1
+              Compositor renders this window to a hardware overlay plane,
+              bypassing the composited framebuffer that PipeWire/XGetImage
+              captures.
+
+          _NET_WM_STATE with SKIP_TASKBAR + SKIP_PAGER
+              Belt-and-suspenders: ensures the window never appears in
+              taskbar, pager, or the alt-tab / window-sharing picker.
         """
+        success = self._try_xlib_exclusion()
+        if not success:
+            success = self._try_xprop_exclusion()
+
+        self._stealth_active = success
+        label = self._stealth_label
+        label.setProperty("active", "true" if success else "false")
+        # Force Qt to re-evaluate the stylesheet property selector
+        label.style().unpolish(label)
+        label.style().polish(label)
+        if success:
+            logger.info("Screen-capture exclusion active.")
+        else:
+            logger.warning("Screen-capture exclusion could not be applied.")
+
+    def _try_xlib_exclusion(self) -> bool:
+        """Use python-xlib to set bypass-compositor and state atoms."""
+        try:
+            from Xlib import display as Xdisplay, Xatom
+            dpy = Xdisplay.Display()
+            win_id = int(self.winId())
+            win = dpy.create_resource_object("window", win_id)
+
+            # _NET_WM_BYPASS_COMPOSITOR = 1  →  render to hardware overlay
+            bypass_atom = dpy.intern_atom("_NET_WM_BYPASS_COMPOSITOR", False)
+            win.change_property(bypass_atom, Xatom.CARDINAL, 32, [1])
+
+            # Add SKIP_TASKBAR + SKIP_PAGER to _NET_WM_STATE
+            state_atom      = dpy.intern_atom("_NET_WM_STATE", False)
+            skip_taskbar    = dpy.intern_atom("_NET_WM_STATE_SKIP_TASKBAR", False)
+            skip_pager      = dpy.intern_atom("_NET_WM_STATE_SKIP_PAGER", False)
+            win.change_property(state_atom, Xatom.ATOM, 32,
+                                [skip_taskbar, skip_pager])
+
+            dpy.flush()
+            dpy.close()
+            logger.debug("Capture exclusion set via python-xlib.")
+            return True
+        except ImportError:
+            logger.debug("python-xlib not installed — falling back to xprop.")
+            return False
+        except Exception as exc:
+            logger.debug(f"python-xlib exclusion failed: {exc}")
+            return False
+
+    def _try_xprop_exclusion(self) -> bool:
+        """Fallback: set bypass-compositor via xprop subprocess."""
         try:
             win_id = str(int(self.winId()))
-            # _NET_WM_BYPASS_COMPOSITOR = 1  →  bypass compositor when possible
-            subprocess.run(
+            r = subprocess.run(
                 ["xprop", "-id", win_id,
                  "-f", "_NET_WM_BYPASS_COMPOSITOR", "32c",
                  "-set", "_NET_WM_BYPASS_COMPOSITOR", "1"],
-                capture_output=True, timeout=2,
+                capture_output=True, check=False, timeout=3,
             )
-            logger.debug("Screen-capture exclusion applied (bypass compositor)")
+            success = r.returncode == 0
+            if success:
+                logger.debug("Capture exclusion set via xprop.")
+            return success
         except Exception as exc:
-            logger.warning(f"Could not apply capture exclusion: {exc}")
+            logger.warning(f"xprop exclusion also failed: {exc}")
+            return False
 
     # ------------------------------------------------------------------
     # Slots (Qt main thread)
@@ -412,7 +491,7 @@ class GhostWindow(QMainWindow):
         self._drag_pos = None
 
     # ------------------------------------------------------------------
-    # Legacy compat helpers (tests use these directly)
+    # Legacy compat helpers
     # ------------------------------------------------------------------
 
     def _markdown_to_html(self, text: str) -> str:
