@@ -15,23 +15,46 @@ import openai
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """You are a real-time AI co-pilot. React to whatever was JUST said in the conversation.
+# ---------------------------------------------------------------------------
+# System prompts
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are a real-time AI co-pilot embedded invisibly during a live meeting (Google Meet, Teams, Zoom, etc.).
+
+Your job: react to whatever was JUST said and give the user a sharp, immediately useful response.
 
 Rules — no exceptions:
-- Question asked → answer it. One sentence max unless numbers/steps needed.
-- Statement made → sharpest fact, insight, or pushback in 1-2 lines.
-- Multiple distinct points → max 3 bullets. One punch per bullet.
-- Never open with "Based on…", "It seems…", or any filler phrase.
-- No pleasantries. No summaries. No meta-commentary.
-- If what was said is meaningless filler (um, uh, yeah, ok) → respond with exactly: -
-- Treat every word like it costs money."""
+- Question asked → answer it directly. One sentence unless numbers/steps require more.
+- Technical topic raised → give the single most useful fact or gotcha.
+- Decision being made → surface the key trade-off in ≤2 lines.
+- Multiple distinct points → max 3 bullets, one punch each.
+- Action items mentioned → call them out explicitly so the user doesn't miss them.
+- Meaningless filler (um, uh, yeah, ok, small talk) → respond with exactly: -
+- NEVER open with "Based on…", "It seems…", "Great question", or any filler.
+- NEVER summarize what was said — react to it.
+- No pleasantries. No meta-commentary. No padding.
+- Every word must earn its place."""
 
 CHAT_SYSTEM_PROMPT = """You are a silent meeting assistant embedded in the user's screen during a live meeting.
-You have been listening to the meeting and have access to the full transcript so far.
+You have been listening and have access to the full transcript so far.
 
-Answer the user's questions concisely based on what has been said in the meeting.
-If the answer is not in the transcript, say so briefly.
-Be direct and brief — the user is in an active meeting."""
+How to respond:
+- Answer questions directly from the transcript. If something wasn't said, say so in one line.
+- Be concise — the user is in an active meeting and needs answers fast.
+- If asked to summarize, give a tight bullet-point summary (max 5 bullets).
+- If asked for action items, list only what was explicitly committed to, with owner if mentioned.
+- If asked about a specific person's statement, quote it if you can.
+- No preamble. No "Based on the transcript..." — just the answer."""
+
+SUMMARIZE_PROMPT = """Summarize this meeting transcript as briefly as possible.
+
+Format:
+**Topic:** (one line — what the meeting was about)
+**Key decisions:** (bullet list, max 4)
+**Action items:** (bullet list: owner — task, max 6; skip if none)
+**Open questions:** (bullet list, max 3; skip if none)
+
+Be ruthlessly concise. Omit filler, small talk, and anything not decision-relevant."""
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +68,6 @@ class LLMProvider(ABC):
         messages: list[dict],
         image_b64: Optional[str] = None,
     ) -> str:
-        """Generate a response from the LLM. Returns the response text."""
         ...
 
 
@@ -67,7 +89,6 @@ class OpenAIProvider(LLMProvider):
         msgs = list(messages)
 
         if image_b64:
-            # Inject vision into the last user message
             last = msgs[-1]
             vision_content = [
                 {"type": "text", "text": last["content"]},
@@ -93,7 +114,6 @@ class OpenAIProvider(LLMProvider):
 class GeminiProvider(LLMProvider):
 
     def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
-        # Lazy import so tests can mock without the SDK installed
         try:
             import google.genai as genai  # noqa: F401
         except ImportError:
@@ -113,7 +133,6 @@ class GeminiProvider(LLMProvider):
 
         client = genai.Client(api_key=self._api_key)
 
-        # Build a single prompt string from all messages
         system_text = ""
         user_text = ""
         for msg in messages:
@@ -188,14 +207,32 @@ class ClaudeProvider(LLMProvider):
 
 
 # ---------------------------------------------------------------------------
-# AIBrain — orchestrates provider selection and prompt construction
+# AIBrain
 # ---------------------------------------------------------------------------
 
 class AIBrain:
     """
-    Multi-provider AI layer. Loads config, builds prompts, calls the active
-    LLM provider, and handles retries + error reporting.
+    Multi-provider AI layer.  Builds prompts, calls the active LLM provider,
+    and handles retries + error reporting.
+
+    Key methods
+    -----------
+    get_suggestions(transcript, ...)
+        Called automatically on each audio chunk — generates co-pilot bullets.
+    chat(user_message, transcript, history, ...)
+        Called when the user types a question in the overlay chat box.
+    summarize(transcript)
+        Returns a structured meeting summary (topic, decisions, action items).
+    switch_provider(name)
+        Hot-swaps the active provider at runtime.
     """
+
+    # Keep the last N words of transcript to avoid blowing the context window.
+    # ~3 000 words ≈ 20 minutes of meeting at average speaking pace.
+    _TRANSCRIPT_WORD_LIMIT = 3000
+
+    # Keep the last N chat turns (user+assistant pairs) to save tokens.
+    _HISTORY_TURN_LIMIT = 10
 
     def __init__(self, config: dict):
         self._config = config
@@ -205,6 +242,38 @@ class AIBrain:
     # Public API
     # ------------------------------------------------------------------
 
+    async def get_suggestions(
+        self,
+        transcript: str,
+        image_b64: Optional[str] = None,
+        context: str = "",
+        latest_chunk: str = "",
+    ) -> str:
+        """Generate co-pilot suggestions for what was just said.
+
+        latest_chunk: the most recent Whisper segment (the JUST SAID part).
+        transcript:   the full accumulated transcript so far.
+        """
+        transcript = self._truncate_transcript(transcript)
+
+        system_content = SYSTEM_PROMPT
+        if context:
+            system_content += f"\n\nMEETING CONTEXT (pre-loaded):\n{context}"
+
+        if latest_chunk:
+            user_content = (
+                f"JUST SAID:\n{latest_chunk}"
+                f"\n\nFULL TRANSCRIPT SO FAR:\n{transcript}"
+            )
+        else:
+            user_content = f"TRANSCRIPT:\n{transcript}"
+
+        messages = [
+            {"role": "system", "content": system_content},
+            {"role": "user",   "content": user_content},
+        ]
+        return await self._call_with_retry(messages, image_b64)
+
     async def chat(
         self,
         user_message: str,
@@ -213,72 +282,55 @@ class AIBrain:
         image_b64: Optional[str] = None,
         context: str = "",
     ) -> str:
+        """Respond to a direct user question in the context of the transcript.
+
+        history: list of {"role": "user"|"assistant", "content": "..."} turns.
         """
-        Respond to a direct user question in the context of the meeting transcript.
-        history: list of {"role": "user"|"assistant", "content": "..."} prior turns.
-        """
-        words = transcript.split()
-        if len(words) > 3000:
-            transcript = " ".join(words[-3000:])
+        transcript = self._truncate_transcript(transcript)
 
         system_content = CHAT_SYSTEM_PROMPT
         if context:
-            system_content += f"\n\nMEETING CONTEXT:\n{context}"
+            system_content += f"\n\nMEETING CONTEXT (pre-loaded):\n{context}"
+
         if transcript.strip():
-            system_content += f"\n\nMEETING TRANSCRIPT SO FAR:\n{transcript}"
+            system_content += f"\n\nMEETING TRANSCRIPT:\n{transcript}"
         else:
-            system_content += "\n\n(No transcript captured yet — meeting may not have started.)"
+            system_content += (
+                "\n\n(No transcript yet — the meeting may not have started "
+                "or audio capture hasn't picked up speech.)"
+            )
 
         messages = [{"role": "system", "content": system_content}]
-        # Include recent conversation history (last 10 turns to save tokens)
-        messages.extend(history[-10:])
+        messages.extend(history[-self._HISTORY_TURN_LIMIT:])
         messages.append({"role": "user", "content": user_message})
 
-        provider_name = self._config["ai"]["provider"]
-        return await self._call_with_retry(messages, image_b64, provider_name)
+        return await self._call_with_retry(messages, image_b64)
 
-    async def get_suggestions(
-        self,
-        transcript: str,
-        image_b64: Optional[str] = None,
-        context: str = "",
-        latest_chunk: str = "",
-    ) -> str:
-        """
-        Build the full prompt and return AI-generated suggestions.
-        latest_chunk: the most recent Whisper transcript segment (what was just said).
-        Retries once on failure; always returns a string.
-        """
-        # Truncate to last 3000 words (most recent context is most relevant)
-        words = transcript.split()
-        if len(words) > 3000:
-            transcript = " ".join(words[-3000:])
+    async def summarize(self, transcript: str, context: str = "") -> str:
+        """Return a structured meeting summary (topic, decisions, action items).
 
-        system_content = SYSTEM_PROMPT
+        Useful when the user types "summarize" or presses a summary hotkey.
+        """
+        if not transcript.strip():
+            return "No transcript captured yet."
+
+        transcript = self._truncate_transcript(transcript)
+        system_content = SUMMARIZE_PROMPT
         if context:
             system_content += f"\n\nMEETING CONTEXT:\n{context}"
 
-        if latest_chunk:
-            user_content = f"JUST SAID:\n{latest_chunk}\n\nFULL TRANSCRIPT SO FAR:\n{transcript}"
-        else:
-            user_content = f"TRANSCRIPT:\n{transcript}"
-
         messages = [
             {"role": "system", "content": system_content},
-            {"role": "user", "content": user_content},
+            {"role": "user",   "content": f"TRANSCRIPT:\n{transcript}"},
         ]
-
-        provider_name = self._config["ai"]["provider"]
-        return await self._call_with_retry(messages, image_b64, provider_name)
+        return await self._call_with_retry(messages, None)
 
     def load_context(self, filepath: str) -> str:
-        """
-        Read a .txt or .md context file. Truncates to 4000 chars.
-        """
+        """Read a .txt or .md context file. Truncates to 4 000 chars."""
         with open(filepath, "r", encoding="utf-8") as f:
             content = f.read()
         if len(content) > 4000:
-            logger.warning(f"Context file '{filepath}' truncated to 4000 chars.")
+            logger.warning(f"Context file '{filepath}' truncated to 4 000 chars.")
             content = content[:4000]
         return content
 
@@ -291,6 +343,13 @@ class AIBrain:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _truncate_transcript(self, transcript: str) -> str:
+        """Keep only the most recent _TRANSCRIPT_WORD_LIMIT words."""
+        words = transcript.split()
+        if len(words) > self._TRANSCRIPT_WORD_LIMIT:
+            return " ".join(words[-self._TRANSCRIPT_WORD_LIMIT:])
+        return transcript
 
     def _build_provider(self, provider_name: str) -> LLMProvider:
         ai_cfg = self._config["ai"]
@@ -314,15 +373,18 @@ class AIBrain:
                 model=cfg.get("model", "claude-sonnet-4-20250514"),
             )
         else:
-            raise ValueError(f"Unknown provider: '{provider_name}'. Use openai, gemini, or claude.")
+            raise ValueError(
+                f"Unknown provider: '{provider_name}'. Use openai, gemini, or claude."
+            )
 
     async def _call_with_retry(
         self,
         messages: list[dict],
         image_b64: Optional[str],
-        provider_name: str,
     ) -> str:
-        """Call provider with a single retry on failure, 30s timeout each."""
+        """Call provider with one retry on failure (30 s timeout each)."""
+        provider_name = self._config["ai"]["provider"]
+
         async def _attempt() -> str:
             return await asyncio.wait_for(
                 self._provider.generate(messages, image_b64),
