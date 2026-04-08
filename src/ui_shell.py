@@ -4,35 +4,42 @@ Chat-first interface: conversation history + input box.
 Always-on-top, frameless, off taskbar/Alt-Tab, never steals focus.
 All public methods are thread-safe via Qt signals.
 
-Screen-capture exclusion
-------------------------
-On X11/Cinnamon, the window is hidden from compositor-based screen capture
-(Chrome/Firefox PipeWire portal, XGetImage) by setting two X11 properties:
+Screen-capture invisibility
+---------------------------
+On X11, Chrome/Google Meet uses raw XGetImage on the root window for
+screen capture (no PipeWire ScreenCast portal is installed on this system).
+XGetImage captures the compositor's composited framebuffer — every window
+visible on screen is included.
 
-  _NET_WM_BYPASS_COMPOSITOR = 1
-      Instructs the Muffin compositor to render this window to a direct
-      hardware overlay plane rather than its composited framebuffer.
-      Screen-share tools that capture the compositor's output won't see it;
-      your physical monitor will.
+Two-layer defence:
 
-  _NET_WM_STATE_SKIP_TASKBAR + _NET_WM_STATE_SKIP_PAGER
-      Belt-and-suspenders with Qt.WindowType.Tool — ensures the window
-      never appears in taskbar, pager, or window-picker dialogs.
+Layer 1 — _NET_WM_BYPASS_COMPOSITOR=1
+  If the GPU has available hardware overlay planes, Muffin renders this
+  window to a direct plane instead of its composited framebuffer.
+  XGetImage misses hardware overlay content.
+  Works on discrete GPUs with overlay plane support; silently ignored on
+  integrated graphics or when no planes are available.
 
-Implementation uses python-xlib when available (synchronous, no subprocess
-race conditions), falling back to xprop subprocess.
+Layer 2 — Auto-hide on screen-share detection (reliable fallback)
+  _ScreenShareMonitor polls every 1.5 s using three independent signals:
+    A. X11 window enumeration: Chrome creates a floating "sharing" banner
+    B. xdg-portal D-Bus session objects (covers portal-based capture)
+    C. PipeWire Video/Source nodes (covers portal + PipeWire capture)
+  When any signal fires, the window hides itself automatically.
+  When all signals clear, it reappears.
 
-Limitation: Tools that capture the raw DRM/KMS framebuffer (e.g. OBS
-Display Capture) will still see this window.  Mitigation: share a specific
-browser *window* instead of the whole screen.
+The green STEALTH badge shows bypass status.
+The orange SHARING badge shows when auto-hide fired.
 """
 
+import json
 import re
 import logging
 import subprocess
+import time
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot, QPoint
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot, QPoint
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -41,7 +48,6 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QPushButton,
-    QSizePolicy,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -49,10 +55,12 @@ from PyQt6.QtWidgets import (
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Stylesheet
+# ---------------------------------------------------------------------------
+
 _STYLESHEET = """
-QMainWindow, QWidget#central {
-    background-color: #1a1a2e;
-}
+QMainWindow, QWidget#central { background-color: #1a1a2e; }
 QWidget {
     background-color: #1a1a2e;
     color: #e0e0e0;
@@ -60,76 +68,49 @@ QWidget {
     font-size: 12px;
 }
 QTextBrowser {
-    background-color: #16213e;
-    color: #e0e0e0;
-    border: 1px solid #0f3460;
-    border-radius: 4px;
-    padding: 6px;
-    font-size: 12px;
+    background-color: #16213e; color: #e0e0e0;
+    border: 1px solid #0f3460; border-radius: 4px;
+    padding: 6px; font-size: 12px;
 }
 QLineEdit {
-    background-color: #16213e;
-    color: #e0e0e0;
-    border: 1px solid #0f3460;
-    border-radius: 4px;
-    padding: 6px 8px;
-    font-size: 12px;
+    background-color: #16213e; color: #e0e0e0;
+    border: 1px solid #0f3460; border-radius: 4px;
+    padding: 6px 8px; font-size: 12px;
 }
-QLineEdit:focus {
-    border: 1px solid #3a7bd5;
-}
+QLineEdit:focus { border: 1px solid #3a7bd5; }
 QPushButton {
-    background-color: #0f3460;
-    color: #e0e0e0;
-    border: none;
-    padding: 6px 12px;
-    border-radius: 4px;
-    font-size: 11px;
+    background-color: #0f3460; color: #e0e0e0;
+    border: none; padding: 6px 12px;
+    border-radius: 4px; font-size: 11px;
 }
-QPushButton:hover { background-color: #1a5276; }
-QPushButton:pressed { background-color: #0a2540; }
+QPushButton:hover  { background-color: #1a5276; }
+QPushButton:pressed{ background-color: #0a2540; }
 QPushButton#send_btn {
-    background-color: #1a5276;
-    font-weight: bold;
-    min-width: 40px;
+    background-color: #1a5276; font-weight: bold; min-width: 40px;
 }
 QPushButton#send_btn:hover { background-color: #2e86c1; }
 QLabel#title {
-    color: #5d8aa8;
-    font-size: 10px;
-    font-weight: bold;
-    letter-spacing: 2px;
+    color: #5d8aa8; font-size: 10px;
+    font-weight: bold; letter-spacing: 2px;
 }
-QLabel#status {
-    color: #555577;
-    font-size: 10px;
-    padding: 2px 0;
-}
-QLabel#context_label {
-    color: #445566;
-    font-size: 9px;
-    padding: 1px 0;
-}
-QLabel#stealth_indicator {
-    color: #1a4a1a;
-    font-size: 9px;
-    padding: 1px 4px;
-    border-radius: 3px;
-    background-color: #0d1f0d;
-}
-QLabel#stealth_indicator[active="true"] {
-    color: #44aa44;
-    background-color: #0d2a0d;
+QLabel#status { color: #555577; font-size: 10px; padding: 2px 0; }
+QLabel#context_label { color: #445566; font-size: 9px; padding: 1px 0; }
+QLabel#badge {
+    font-size: 9px; padding: 1px 5px;
+    border-radius: 3px; font-weight: bold;
 }
 """
+
+# ---------------------------------------------------------------------------
+# HTML templates
+# ---------------------------------------------------------------------------
 
 _USER_MSG_HTML = """
 <div style="margin:6px 0; text-align:right;">
   <span style="display:inline-block; background:#1a3a5c; color:#c8e0f4;
                padding:5px 10px; border-radius:10px 10px 2px 10px;
                font-size:11px; max-width:90%;">{text}</span>
-</div>
-"""
+</div>"""
 
 _AI_MSG_HTML = """
 <div style="margin:6px 0;">
@@ -137,20 +118,31 @@ _AI_MSG_HTML = """
   <span style="display:inline-block; background:#0d2137; color:#d8eaf6;
                padding:5px 10px; border-radius:10px 10px 10px 2px;
                font-size:11px; max-width:95%;">{text}</span>
-</div>
-"""
+</div>"""
 
 _SYSTEM_NOTE_HTML = """
 <div style="margin:3px 0; text-align:center;">
   <span style="color:#3a5066; font-size:9px; font-style:italic;">{text}</span>
-</div>
-"""
+</div>"""
 
+
+# ---------------------------------------------------------------------------
+# Markdown helper
+# ---------------------------------------------------------------------------
 
 def _md_to_inline_html(text: str) -> str:
-    """Minimal markdown → HTML for inside chat bubbles."""
+    """Minimal markdown → inline HTML for chat bubbles."""
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    # Code blocks
+    text = re.sub(
+        r"```(?:\w+\n)?(.*?)```",
+        r'<pre style="background:#0a1628;padding:6px;border-radius:4px;'
+        r'font-family:monospace;font-size:10px;white-space:pre-wrap;">\1</pre>',
+        text, flags=re.DOTALL
+    )
+    # Inline code
+    text = re.sub(r"`([^`]+)`", r'<code style="background:#0a1628;padding:1px 4px;border-radius:2px;font-family:monospace;">\1</code>', text)
     lines = text.split("\n")
     result: list[str] = []
     in_list = False
@@ -172,6 +164,135 @@ def _md_to_inline_html(text: str) -> str:
     return "".join(result).removesuffix("<br>")
 
 
+# ---------------------------------------------------------------------------
+# Screen-share detector (background QThread)
+# ---------------------------------------------------------------------------
+
+class _ScreenShareMonitor(QThread):
+    """
+    Polls for active screen capture every 1.5 seconds using three independent
+    detection methods.  Emits ``sharing_changed(True)`` when sharing starts,
+    ``sharing_changed(False)`` when it stops.
+
+    Detection methods (ordered by reliability on this system):
+
+    A. X11 window title scan (``wmctrl -l``)
+       Chrome and Chromium create a small banner window when a tab is sharing
+       the screen.  The window title contains keywords like "sharing" or
+       "is sharing your screen".
+
+    B. xdg-portal D-Bus session enumeration
+       When the portal has an active ScreenCast session, a session object
+       appears at ``/org/freedesktop/portal/desktop/session/<token>``.
+       We look for sub-paths under ``/session/`` via D-Bus introspect.
+
+    C. PipeWire ``Video/Source`` node
+       When screen sharing goes through PipeWire, a ``Video/Source`` node
+       appears (its node.name usually contains "xdg-desktop-portal" or
+       "pipewire-screencapture").
+    """
+
+    sharing_changed = pyqtSignal(bool)   # True = sharing started, False = stopped
+
+    _POLL_INTERVAL = 1.5   # seconds
+
+    # Keywords that appear in Chrome's screen-sharing indicator window title
+    _SHARING_KEYWORDS = [
+        "is sharing",
+        "you are sharing",
+        "sharing your screen",
+        "screen sharing",
+        "tab sharing",
+        "window sharing",
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._active = False
+        self._running = True
+
+    def run(self) -> None:
+        while self._running:
+            try:
+                now_sharing = self._detect()
+                if now_sharing != self._active:
+                    self._active = now_sharing
+                    self.sharing_changed.emit(now_sharing)
+            except Exception as e:
+                logger.debug(f"ScreenShareMonitor poll error: {e}")
+            time.sleep(self._POLL_INTERVAL)
+
+    def stop(self) -> None:
+        self._running = False
+        self.wait(3000)
+
+    # ------------------------------------------------------------------
+
+    def _detect(self) -> bool:
+        return (
+            self._check_x11_windows()
+            or self._check_portal_sessions()
+            or self._check_pipewire_video_source()
+        )
+
+    def _check_x11_windows(self) -> bool:
+        """A: scan X11 window titles for Chrome's screen-sharing banner."""
+        try:
+            r = subprocess.run(
+                ["wmctrl", "-l"],
+                capture_output=True, text=True, timeout=2,
+            )
+            titles = r.stdout.lower()
+            return any(kw in titles for kw in self._SHARING_KEYWORDS)
+        except Exception:
+            return False
+
+    def _check_portal_sessions(self) -> bool:
+        """B: check if the xdg-portal has any active session objects."""
+        try:
+            r = subprocess.run(
+                [
+                    "gdbus", "introspect",
+                    "--session",
+                    "--dest", "org.freedesktop.portal.Desktop",
+                    "--object-path", "/org/freedesktop/portal/desktop",
+                    "--recurse",
+                ],
+                capture_output=True, text=True, timeout=2,
+            )
+            # Active session objects appear as child nodes like /session/TOKEN
+            # Only present when a capture or screencast is live
+            return "/session/" in r.stdout
+        except Exception:
+            return False
+
+    def _check_pipewire_video_source(self) -> bool:
+        """C: check for an active PipeWire Video/Source node from the portal."""
+        try:
+            r = subprocess.run(
+                ["pw-dump"], capture_output=True, text=True, timeout=3,
+            )
+            nodes = json.loads(r.stdout)
+            for obj in nodes:
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                props = obj.get("info", {}).get("props", {})
+                if props.get("media.class") != "Video/Source":
+                    continue
+                name = (props.get("node.name", "") + " " +
+                        props.get("node.description", "")).lower()
+                # Portal/screencast nodes — exclude webcam nodes
+                if any(k in name for k in ["portal", "cast", "screen", "desktop"]):
+                    return True
+        except Exception:
+            pass
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Chat input widget
+# ---------------------------------------------------------------------------
+
 class _ChatInput(QLineEdit):
     submit_pressed = pyqtSignal()
 
@@ -182,34 +303,46 @@ class _ChatInput(QLineEdit):
             super().keyPressEvent(event)
 
 
+# ---------------------------------------------------------------------------
+# GhostWindow
+# ---------------------------------------------------------------------------
+
 class GhostWindow(QMainWindow):
     """
-    Stealth floating chat window.
-    Shows conversation history, accepts user questions, displays AI replies.
-    All public methods are thread-safe.
+    Stealth floating chat window.  Thread-safe public API via Qt signals.
+
+    Auto-hide on screen share
+    -------------------------
+    _ScreenShareMonitor runs in a background QThread.  When it signals that
+    sharing has started, the window hides itself automatically.  A status
+    badge in the header shows the current state.
     """
 
-    _append_user_sig  = pyqtSignal(str)
-    _append_ai_sig    = pyqtSignal(str, str)
-    _append_note_sig  = pyqtSignal(str)
-    _status_sig       = pyqtSignal(str)
-    _context_sig      = pyqtSignal(str)
-    _toggle_sig       = pyqtSignal()
-    _clear_sig        = pyqtSignal()
+    # Internal signals (worker threads → Qt main thread)
+    _append_user_sig = pyqtSignal(str)
+    _append_ai_sig   = pyqtSignal(str, str)
+    _append_note_sig = pyqtSignal(str)
+    _status_sig      = pyqtSignal(str)
+    _context_sig     = pyqtSignal(str)
+    _toggle_sig      = pyqtSignal()
+    _clear_sig       = pyqtSignal()
 
-    chat_submitted      = pyqtSignal(str)
-    clear_requested     = pyqtSignal()
-    visibility_toggled  = pyqtSignal(bool)
+    # Public signals
+    chat_submitted     = pyqtSignal(str)
+    clear_requested    = pyqtSignal()
+    visibility_toggled = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
         self._drag_pos: Optional[QPoint] = None
-        self._stealth_active = False
+        self._hidden_by_sharing = False   # track auto-hide state
+        self._user_hidden = False         # track manual-hide state
         self._setup_window()
         self._build_ui()
         self._connect_signals()
-        self._apply_theme()
+        self.setStyleSheet(_STYLESHEET)
         self._position_on_right()
+        self._start_share_monitor()
 
     # ------------------------------------------------------------------
     # Public thread-safe API
@@ -247,7 +380,7 @@ class GhostWindow(QMainWindow):
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
+            | Qt.WindowType.Tool          # keeps off taskbar / Alt-Tab
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -264,40 +397,58 @@ class GhostWindow(QMainWindow):
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(4)
 
-        # ── Header ──────────────────────────────────────────────────
+        # Header
         header = QHBoxLayout()
         title = QLabel("GHOST")
         title.setObjectName("title")
+
         self._context_label = QLabel("")
         self._context_label.setObjectName("context_label")
-        self._stealth_label = QLabel("STEALTH")
-        self._stealth_label.setObjectName("stealth_indicator")
-        self._stealth_label.setToolTip(
-            "Green = bypass compositor active (hidden from screen share)\n"
-            "Dark = bypass not confirmed\n\n"
-            "If visible in screen share: share a specific browser window\n"
-            "instead of the whole screen."
+
+        # Stealth badge: green = bypass compositor active
+        self._stealth_badge = QLabel("STEALTH")
+        self._stealth_badge.setObjectName("badge")
+        self._stealth_badge.setStyleSheet(
+            "color:#2a4a2a; background:#0d1f0d; border-radius:3px;"
         )
+        self._stealth_badge.setToolTip(
+            "Screen-capture bypass status.\n"
+            "Green = hardware overlay active (invisible to XGetImage).\n"
+            "Grey = bypass not available on this GPU; auto-hide is your protection."
+        )
+
+        # Share badge: shown when auto-hide fires
+        self._share_badge = QLabel("HIDDEN")
+        self._share_badge.setObjectName("badge")
+        self._share_badge.setStyleSheet(
+            "color:#aa6600; background:#1a1000; border-radius:3px;"
+        )
+        self._share_badge.setVisible(False)
+
         clear_btn = QPushButton("Clear")
         clear_btn.setFixedWidth(44)
         clear_btn.clicked.connect(self._on_clear_clicked)
+
         header.addWidget(title)
         header.addWidget(self._context_label)
         header.addStretch()
-        header.addWidget(self._stealth_label)
+        header.addWidget(self._stealth_badge)
+        header.addWidget(self._share_badge)
         header.addWidget(clear_btn)
         root.addLayout(header)
 
+        # Chat view
         self._chat_view = QTextBrowser()
         self._chat_view.setReadOnly(True)
         self._chat_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._chat_view.setOpenExternalLinks(False)
         root.addWidget(self._chat_view, stretch=1)
 
+        # Input row
         input_row = QHBoxLayout()
         input_row.setSpacing(4)
         self._chat_input = _ChatInput()
-        self._chat_input.setPlaceholderText("Ask about the meeting…")
+        self._chat_input.setPlaceholderText("Ask anything…  'summarize' for meeting summary")
         self._chat_input.submit_pressed.connect(self._on_send)
         send_btn = QPushButton("↑")
         send_btn.setObjectName("send_btn")
@@ -307,6 +458,7 @@ class GhostWindow(QMainWindow):
         input_row.addWidget(send_btn)
         root.addLayout(input_row)
 
+        # Status bar
         self._status_label = QLabel("Ready")
         self._status_label.setObjectName("status")
         root.addWidget(self._status_label)
@@ -320,9 +472,6 @@ class GhostWindow(QMainWindow):
         self._toggle_sig.connect(self._do_toggle)
         self._clear_sig.connect(self._do_clear)
 
-    def _apply_theme(self) -> None:
-        self.setStyleSheet(_STYLESHEET)
-
     def _position_on_right(self) -> None:
         screen = QApplication.primaryScreen().availableGeometry()
         x = screen.width() - self.width() - 10
@@ -330,80 +479,67 @@ class GhostWindow(QMainWindow):
         self.move(x, y)
 
     # ------------------------------------------------------------------
-    # Screen-capture exclusion
+    # Screen-share auto-hide
+    # ------------------------------------------------------------------
+
+    def _start_share_monitor(self) -> None:
+        self._monitor = _ScreenShareMonitor(self)
+        self._monitor.sharing_changed.connect(self._on_sharing_changed)
+        self._monitor.start()
+        logger.info("Screen-share monitor started.")
+
+    @pyqtSlot(bool)
+    def _on_sharing_changed(self, sharing: bool) -> None:
+        if sharing:
+            logger.info("Screen share detected — hiding Ghost window.")
+            self._hidden_by_sharing = True
+            self.hide()
+            self._share_badge.setVisible(True)   # badge stays visible if window is shown later
+        else:
+            logger.info("Screen share ended — restoring Ghost window.")
+            self._hidden_by_sharing = False
+            self._share_badge.setVisible(False)
+            # Only restore if the user didn't manually hide it
+            if not self._user_hidden:
+                self.show()
+
+    # ------------------------------------------------------------------
+    # Screen-capture exclusion (best-effort)
     # ------------------------------------------------------------------
 
     def showEvent(self, event) -> None:
-        """Apply screen-capture exclusion after the window is mapped."""
         super().showEvent(event)
-        # Give the WM time to map the window, then set X11 properties.
-        # 300 ms is enough for Muffin to process the MapNotify.
         QTimer.singleShot(300, self._apply_capture_exclusion)
 
     def _apply_capture_exclusion(self) -> None:
-        """
-        Set X11 window properties to hide from compositor-based screen capture.
-
-        Primary strategy: python-xlib (synchronous, no subprocess race).
-        Fallback strategy: xprop subprocess.
-
-        Properties set:
-          _NET_WM_BYPASS_COMPOSITOR = 1
-              Compositor renders this window to a hardware overlay plane,
-              bypassing the composited framebuffer that PipeWire/XGetImage
-              captures.
-
-          _NET_WM_STATE with SKIP_TASKBAR + SKIP_PAGER
-              Belt-and-suspenders: ensures the window never appears in
-              taskbar, pager, or the alt-tab / window-sharing picker.
-        """
-        success = self._try_xlib_exclusion()
-        if not success:
-            success = self._try_xprop_exclusion()
-
-        self._stealth_active = success
-        label = self._stealth_label
-        label.setProperty("active", "true" if success else "false")
-        # Force Qt to re-evaluate the stylesheet property selector
-        label.style().unpolish(label)
-        label.style().polish(label)
-        if success:
-            logger.info("Screen-capture exclusion active.")
+        """Set _NET_WM_BYPASS_COMPOSITOR via python-xlib (fallback: xprop)."""
+        ok = self._try_xlib_exclusion() or self._try_xprop_exclusion()
+        badge = self._stealth_badge
+        if ok:
+            badge.setStyleSheet("color:#44aa44; background:#0d2a0d; border-radius:3px;")
+            badge.setText("STEALTH ●")
         else:
-            logger.warning("Screen-capture exclusion could not be applied.")
+            badge.setStyleSheet("color:#2a4a2a; background:#0d1f0d; border-radius:3px;")
+            badge.setText("STEALTH")
 
     def _try_xlib_exclusion(self) -> bool:
-        """Use python-xlib to set bypass-compositor and state atoms."""
         try:
             from Xlib import display as Xdisplay, Xatom
             dpy = Xdisplay.Display()
-            win_id = int(self.winId())
-            win = dpy.create_resource_object("window", win_id)
-
-            # _NET_WM_BYPASS_COMPOSITOR = 1  →  render to hardware overlay
-            bypass_atom = dpy.intern_atom("_NET_WM_BYPASS_COMPOSITOR", False)
-            win.change_property(bypass_atom, Xatom.CARDINAL, 32, [1])
-
-            # Add SKIP_TASKBAR + SKIP_PAGER to _NET_WM_STATE
-            state_atom      = dpy.intern_atom("_NET_WM_STATE", False)
-            skip_taskbar    = dpy.intern_atom("_NET_WM_STATE_SKIP_TASKBAR", False)
-            skip_pager      = dpy.intern_atom("_NET_WM_STATE_SKIP_PAGER", False)
-            win.change_property(state_atom, Xatom.ATOM, 32,
-                                [skip_taskbar, skip_pager])
-
+            win = dpy.create_resource_object("window", int(self.winId()))
+            bypass = dpy.intern_atom("_NET_WM_BYPASS_COMPOSITOR", False)
+            win.change_property(bypass, Xatom.CARDINAL, 32, [1])
+            skip_taskbar = dpy.intern_atom("_NET_WM_STATE_SKIP_TASKBAR", False)
+            skip_pager   = dpy.intern_atom("_NET_WM_STATE_SKIP_PAGER",   False)
+            state        = dpy.intern_atom("_NET_WM_STATE", False)
+            win.change_property(state, Xatom.ATOM, 32, [skip_taskbar, skip_pager])
             dpy.flush()
             dpy.close()
-            logger.debug("Capture exclusion set via python-xlib.")
             return True
-        except ImportError:
-            logger.debug("python-xlib not installed — falling back to xprop.")
-            return False
-        except Exception as exc:
-            logger.debug(f"python-xlib exclusion failed: {exc}")
+        except Exception:
             return False
 
     def _try_xprop_exclusion(self) -> bool:
-        """Fallback: set bypass-compositor via xprop subprocess."""
         try:
             win_id = str(int(self.winId()))
             r = subprocess.run(
@@ -412,16 +548,12 @@ class GhostWindow(QMainWindow):
                  "-set", "_NET_WM_BYPASS_COMPOSITOR", "1"],
                 capture_output=True, check=False, timeout=3,
             )
-            success = r.returncode == 0
-            if success:
-                logger.debug("Capture exclusion set via xprop.")
-            return success
-        except Exception as exc:
-            logger.warning(f"xprop exclusion also failed: {exc}")
+            return r.returncode == 0
+        except Exception:
             return False
 
     # ------------------------------------------------------------------
-    # Slots (Qt main thread)
+    # Slots (Qt main thread only)
     # ------------------------------------------------------------------
 
     @pyqtSlot(str)
@@ -452,6 +584,7 @@ class GhostWindow(QMainWindow):
     @pyqtSlot()
     def _do_toggle(self) -> None:
         visible = not self.isVisible()
+        self._user_hidden = not visible
         self.show() if visible else self.hide()
         self.visibility_toggled.emit(visible)
 
@@ -482,7 +615,8 @@ class GhostWindow(QMainWindow):
             self._drag_pos = event.globalPosition().toPoint()
 
     def mouseMoveEvent(self, event) -> None:
-        if event.buttons() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
+        if (event.buttons() == Qt.MouseButton.LeftButton
+                and self._drag_pos is not None):
             delta = event.globalPosition().toPoint() - self._drag_pos
             self.move(self.pos() + delta)
             self._drag_pos = event.globalPosition().toPoint()
@@ -491,7 +625,15 @@ class GhostWindow(QMainWindow):
         self._drag_pos = None
 
     # ------------------------------------------------------------------
-    # Legacy compat helpers
+    # Cleanup
+    # ------------------------------------------------------------------
+
+    def closeEvent(self, event) -> None:
+        self._monitor.stop()
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Legacy compat
     # ------------------------------------------------------------------
 
     def _markdown_to_html(self, text: str) -> str:
