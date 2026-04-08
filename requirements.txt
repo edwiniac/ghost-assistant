@@ -5,3 +5,4 @@ google-genai>=1.0.0
 anthropic>=0.30.0
 pyyaml>=6.0
 pynput>=1.7.6
+python-xlib>=0.33
