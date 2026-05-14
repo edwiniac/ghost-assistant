@@ -4,6 +4,7 @@ Manages Qt event loop, audio background thread, global hotkeys,
 AI thread pool, chat interface, and graceful shutdown.
 """
 
+import argparse
 import asyncio
 import logging
 import signal
@@ -18,6 +19,8 @@ from pynput import keyboard
 from src.ai_brain import AIBrain
 from src.audio_pipeline import AudioPipeline
 from src.logger import MeetingLogger
+from src.platform_detector import get_platform_info
+from src.shield_manager import ShieldManager
 from src.ui_shell import GhostWindow
 from src.vision_capture import VisionCapture
 
@@ -39,6 +42,24 @@ def _load_config(path: str = "config.yaml") -> dict:
         return yaml.safe_load(f)
 
 
+def _parse_args() -> argparse.Namespace:
+    """Parse CLI arguments (--browser overrides config.yaml)."""
+    parser = argparse.ArgumentParser(
+        description="Ghost Assistant — Stealth meeting companion",
+    )
+    parser.add_argument(
+        "--browser",
+        default=None,
+        choices=["chromium", "google-chrome", "firefox", "brave", "none"],
+        help=(
+            "Launch a browser with the ghost_shield.so LD_PRELOAD shield. "
+            "'none' disables browser launch. "
+            "Overrides shield.launch_browser in config.yaml."
+        ),
+    )
+    return parser.parse_args()
+
+
 def _run_ai(coro) -> str:
     """Run an async coroutine synchronously inside a worker thread."""
     loop = asyncio.new_event_loop()
@@ -51,6 +72,11 @@ def _run_ai(coro) -> str:
 
 def main() -> None:
     # ------------------------------------------------------------------
+    # 0. CLI arguments
+    # ------------------------------------------------------------------
+    args = _parse_args()
+
+    # ------------------------------------------------------------------
     # 1. Config
     # ------------------------------------------------------------------
     config = _load_config()
@@ -62,10 +88,41 @@ def main() -> None:
     app = QApplication(sys.argv)
 
     # ------------------------------------------------------------------
-    # 3. Module initialisation
+    # 3. Shield Manager — screen-capture defense
+    # ------------------------------------------------------------------
+    shield = ShieldManager()
+    shield_available = shield.ensure_built()
+    if shield_available:
+        logger.info("🛡️  ghost_shield.so ready at %s", shield.so_path)
+    else:
+        logger.warning(
+            "🛡️  ghost_shield.so not available — LD_PRELOAD shield disabled.\n"
+            "    Install build deps: sudo apt install gcc libx11-dev libxext-dev libxcomposite-dev"
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Platform detection — system environment info
+    # ------------------------------------------------------------------
+    platform = get_platform_info()
+    logger.info(
+        "Ghost Assistant starting on %s (%s), %s, audio=%s",
+        platform.os_name, platform.kernel, platform.arch,
+        platform.audio_backend.value,
+    )
+    logger.info(
+        "Display: %s | GPU: %s/%s",
+        platform.display_server.value, platform.gpu_vendor, platform.gpu_model,
+    )
+    if platform.available_screenshot_tools:
+        logger.info("Screenshot tools: %s", ", ".join(platform.available_screenshot_tools))
+    if platform.missing_screenshot_tools:
+        logger.debug("Missing screenshot tools: %s", ", ".join(platform.missing_screenshot_tools))
+
+    # ------------------------------------------------------------------
+    # 5. Module initialisation
     # ------------------------------------------------------------------
     meeting_logger = MeetingLogger()
-    ghost = GhostWindow()
+    ghost = GhostWindow(shield_manager=shield if shield_available else None)
     vision = VisionCapture()
     ai_brain = AIBrain(config)
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-worker")
@@ -91,7 +148,7 @@ def main() -> None:
         return ai_cfg[p]["model"]
 
     # ------------------------------------------------------------------
-    # 4. AI dispatch helpers
+    # 5. AI dispatch helpers
     # ------------------------------------------------------------------
 
     def _submit(fn) -> None:
@@ -175,7 +232,7 @@ def main() -> None:
         _submit(_task)
 
     # ------------------------------------------------------------------
-    # 5. Audio transcript callbacks
+    # 6. Audio transcript callbacks
     # ------------------------------------------------------------------
 
     def on_transcribing() -> None:
@@ -194,22 +251,23 @@ def main() -> None:
         _dispatch_suggestions(full, latest_chunk=text)
 
     # ------------------------------------------------------------------
-    # 6. Audio pipeline
+    # 7. Audio pipeline
     # ------------------------------------------------------------------
     audio = AudioPipeline(
         api_key=ai_cfg["openai"]["api_key"],
         buffer_seconds=config["audio"]["buffer_seconds"],
+        backend=config["audio"].get("backend", "auto"),
         on_transcript=on_transcript,
         on_transcribing=on_transcribing,
     )
 
     # ------------------------------------------------------------------
-    # 7. Chat input → AI
+    # 8. Chat input → AI
     # ------------------------------------------------------------------
     ghost.chat_submitted.connect(lambda msg: _dispatch_chat(msg))
 
     # ------------------------------------------------------------------
-    # 8. Hotkey actions
+    # 9. Hotkey actions
     # ------------------------------------------------------------------
 
     def hotkey_screenshot() -> None:
@@ -249,7 +307,7 @@ def main() -> None:
         _shutdown()
 
     # ------------------------------------------------------------------
-    # 9. pynput global hotkeys
+    # 10. pynput global hotkeys
     # ------------------------------------------------------------------
     try:
         hotkey_listener = keyboard.GlobalHotKeys({
@@ -265,7 +323,21 @@ def main() -> None:
         logger.warning(f"Could not register hotkeys: {e}. Use the UI instead.")
 
     # ------------------------------------------------------------------
-    # 10. Graceful shutdown
+    # 11. Launch shielded browser (if configured)
+    # ------------------------------------------------------------------
+    browser_choice = args.browser or config.get("shield", {}).get("launch_browser", "none")
+    if browser_choice and browser_choice != "none":
+        if shield_available:
+            logger.info("Launching shielded browser: %s", browser_choice)
+            shield.launch_browser(browser_choice)
+        else:
+            logger.warning(
+                "Shielded browser requested but ghost_shield.so not available. "
+                "Launching '%s' without shield.", browser_choice
+            )
+
+    # ------------------------------------------------------------------
+    # 12. Graceful shutdown
     # ------------------------------------------------------------------
 
     def _shutdown(*_args) -> None:
@@ -282,7 +354,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _shutdown)
 
     # ------------------------------------------------------------------
-    # 11. Start
+    # 13. Start
     # ------------------------------------------------------------------
     audio.start()
     ghost.show()
@@ -290,6 +362,22 @@ def main() -> None:
     ghost.append_system_note(
         "Ghost is listening. Ask anything about the meeting, or type 'summarize'."
     )
+
+    # Update shield badge in header
+    if shield_available:
+        shield_status = shield.get_status(auto_hide_state="MONITORING")
+        ghost.set_shield_status(shield_status.shield_active, shield_status.shield_available)
+        ghost.append_system_note(
+            f"🛡️ Shield ready ({shield_status.shield_label()}). "
+            f"Bypass: {shield_status.bypass_label()}. "
+            f"Auto-hide: {shield_status.auto_hide_label() or 'MONITORING'}"
+        )
+    else:
+        ghost.set_shield_status(False, False)
+        ghost.append_system_note(
+            "🛡️ Shield unavailable — auto-hide is your primary defense."
+        )
+
     meeting_logger.log_system("Ghost Assistant started")
     logger.info("Ghost Assistant running. Ctrl+Shift+Q to quit.")
 

@@ -5,6 +5,7 @@ Run with: python -m pytest tests/test_ui.py -v
 """
 
 import sys
+import time
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
@@ -273,6 +274,64 @@ class TestScreenShareAutoHide:
 # ScreenShareMonitor unit tests
 # ---------------------------------------------------------------------------
 
+class TestXGetImageMonitor:
+
+    def test_instantiates(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        m = _XGetImageMonitor()
+        assert m is not None
+
+    def test_capturing_starts_false(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        m = _XGetImageMonitor()
+        assert m.capturing is False
+
+    def test_capturing_true_when_threshold_exceeded(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        m = _XGetImageMonitor()
+        now = time.time()
+        with m._lock:
+            m._last_call = now
+            m._recent = [now] * m._THRESHOLD
+            m._capturing = True
+        assert m.capturing is True
+
+    def test_capturing_auto_clears_after_idle(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        m = _XGetImageMonitor()
+        with m._lock:
+            m._capturing = True
+            m._last_call = time.time() - (m._IDLE_TIMEOUT + 1)
+        assert m.capturing is False
+
+    def test_start_returns_bool(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        from unittest.mock import patch, MagicMock
+        m = _XGetImageMonitor()
+        mock_dpy = MagicMock()
+        mock_dpy.has_extension.return_value = False
+        with patch("Xlib.display.Display", return_value=mock_dpy):
+            result = m.start()
+        assert isinstance(result, bool)
+
+    def test_start_false_when_record_unavailable(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        from unittest.mock import patch, MagicMock
+        m = _XGetImageMonitor()
+        mock_dpy = MagicMock()
+        mock_dpy.has_extension.return_value = False
+        with patch("Xlib.display.Display", return_value=mock_dpy):
+            assert m.start() is False
+
+    def test_start_false_when_xlib_unavailable(self, qapp):
+        from src.ui_shell import _XGetImageMonitor
+        from unittest.mock import patch
+        m = _XGetImageMonitor()
+        with patch.dict("sys.modules", {"Xlib": None, "Xlib.display": None}):
+            result = m.start()
+        assert result is False
+
+
 class TestScreenShareMonitor:
 
     def test_instantiates(self, qapp):
@@ -309,4 +368,74 @@ class TestScreenShareMonitor:
         mock_r.stdout = "1234 N desktop Chrome – Google Meet\n5678 N terminal bash"
         with patch("subprocess.run", return_value=mock_r):
             assert m._check_x11_windows() is False
+        m.stop = lambda: None
+
+    def test_check_xdotool_windows_returns_bool(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "12345\n"
+        with patch("subprocess.run", return_value=mock_r):
+            result = m._check_xdotool_windows()
+            assert isinstance(result, bool)
+        m.stop = lambda: None
+
+    def test_check_xdotool_windows_detects_sharing(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "12345\n"   # non-empty = window found
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_xdotool_windows() is True
+        m.stop = lambda: None
+
+    def test_check_xdotool_windows_silent_when_not_installed(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch
+        m = _ScreenShareMonitor()
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            assert m._check_xdotool_windows() is False
+        m.stop = lambda: None
+
+    def test_check_xdotool_windows_no_false_positive(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = ""          # empty = no matching window
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_xdotool_windows() is False
+        m.stop = lambda: None
+
+    def test_check_screen_capture_processes_returns_bool(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "bash\npython main.py\n"
+        with patch("subprocess.run", return_value=mock_r):
+            result = m._check_screen_capture_processes()
+            assert isinstance(result, bool)
+        m.stop = lambda: None
+
+    def test_check_screen_capture_processes_detects_x11grab(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "ffmpeg -f x11grab -r 30 -s 1920x1080 -i :0 out.mp4\n"
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_screen_capture_processes() is True
+        m.stop = lambda: None
+
+    def test_check_screen_capture_processes_no_false_positive(self, qapp):
+        from src.ui_shell import _ScreenShareMonitor
+        from unittest.mock import patch, MagicMock
+        m = _ScreenShareMonitor()
+        mock_r = MagicMock()
+        mock_r.stdout = "chrome --type=renderer\nffmpeg -f pulse -i default out.mp3\n"
+        with patch("subprocess.run", return_value=mock_r):
+            assert m._check_screen_capture_processes() is False
         m.stop = lambda: None

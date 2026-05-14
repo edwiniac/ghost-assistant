@@ -1,18 +1,45 @@
 # Ghost Assistant — Build Progress
 
-| Phase | Module | Status | Tests | Iterations |
-|-------|--------|--------|-------|-----------|
-| 0 | Scaffolding | ✅ | N/A | - |
-| 1 | AudioPipeline | ✅ | 6/6 passed | 1/3 |
-| 2 | VisionCapture | ✅ | 6/6 passed, 3 skipped* | 1/3 |
-| 3 | GhostWindow | ✅ | 24/24 passed | 2/3 |
-| 4 | AIBrain | ✅ | 17/17 passed | 1/3 |
-| 5 | Logger + Orchestrator | ✅ | 16/16 passed | 1/3 |
-| 6 | Chat Interface | ✅ | all tests updated | 1/3 |
+| Phase | Module | Status | Tests | Notes |
+|-------|--------|--------|-------|-------|
+| 0 | Scaffolding | ✅ | N/A | config.yaml, setup.sh, requirements.txt |
+| 1 | AudioPipeline | ✅ | 15/15 | PCM pipeline + Whisper API |
+| 2 | VisionCapture | ✅ | 9/9 | maim + Pillow resize |
+| 3 | GhostWindow | ✅ | 42/42 | Stealth Qt window |
+| 4 | AIBrain | ✅ | 17/17 | Multi-provider with streaming |
+| 5 | Logger + Orchestrator | ✅ | 16/16 | JSON + fcntl locking |
+| 6 | Chat Interface | ✅ | merged into Phase 3 | Chat UI + signals |
+| 7 | Platform Detection | ✅ | 33/33 | OS/GPU/audio/tool detection |
+| 8 | Shield Manager | ✅ | 30/30 | ghost_shield.so + browser launch |
+| 9 | Production Hardening | ✅ | 18/18 | Streaming AI, UX, log rotation |
 
-**Total: 72 passed, 0 skipped**
+**Total: 180 passed, 0 failed**
 
-**Legend:** ✅ Complete | ❌ Failed | 🔄 In Progress | ⬜ Not Started
+**Legend:** ✅ Complete | ❌ Failed | 🔄 In Progress
+
+---
+
+## Production Upgrades (2026-05-14)
+
+### Platform Portability (Phase 7) ✅
+- `src/platform_detector.py` — auto-detects OS, display server, audio backend, GPU, tools
+- Audio: Pure PulseAudio / PulseAudio-on-PipeWire / native PipeWire auto-detection
+- Removed all "Linux Mint 22" hardcoding — works on any Linux with X11
+- Config: `audio.backend: "auto"` selects best available backend
+
+### Shield Integration (Phase 8) ✅
+- `src/shield_manager.py` — manages ghost_shield.so build, browser launch, status
+- Three-layer defense: ghost_shield.so (any GPU) + compositor bypass (discrete GPU) + auto-hide
+- Shield status shown in Ghost window header
+- Config: `shield.launch_browser: "chromium"` auto-launches with LD_PRELOAD
+
+### Production Hardening (Phase 9) ✅
+- Streaming AI responses (OpenAI + Claude)
+- Config validation on startup
+- Path resolution fix (works from any CWD)
+- Log rotation (keeps last 10 sessions)
+- README.md with full documentation
+- UX polish: provider switcher, shield badges, typing indicator
 
 ---
 
@@ -20,49 +47,16 @@
 
 | Tool | Status | Notes |
 |------|--------|-------|
-| Python 3.12.9 (miniconda3) | ✅ | |
+| Python 3.12 | ✅ | venv with all deps |
 | ffmpeg | ✅ | `/usr/bin/ffmpeg` |
 | pactl | ✅ | `/usr/bin/pactl` |
-| maim | ❌ | `sudo apt install maim slop` to unlock screenshot tests |
-| libxcb-cursor0 | ❌ | `sudo apt install libxcb-cursor0` to use real X11 display |
-| PyQt6 | ✅ | Installed via pip; tests use offscreen platform |
-| google-genai | ✅ | New SDK (replaces deprecated google-generativeai) |
+| maim | ✅ | Installed |
+| libxcb-cursor0 | ❌ | `sudo apt install libxcb-cursor0` for real X11 display |
+| pw-cat / pw-cli | ✅ | PipeWire native tools |
+| xdotool / wmctrl / xprop | ✅ | Screen-share detection |
+| PyQt6 | ✅ | 6.11.0 |
+| google-genai | ✅ | New SDK (not deprecated google-generativeai) |
 | openai, anthropic, pynput, Pillow, pyyaml, pytest | ✅ | |
-
----
-
-## Phase Notes
-
-### Phase 0 — Scaffolding ✅
-Created: `requirements.txt`, `config.yaml`, `setup.sh`, `conftest.py`, `src/__init__.py`,
-`context/meeting_context.md`, `PROGRESS.md`
-
-### Phase 1 — AudioPipeline ✅
-- `src/audio_pipeline.py` + `tests/test_audio.py`
-- All tests passed first run.
-- Key: `buf.name = "audio.wav"` is required by openai v2 SDK.
-
-### Phase 2 — VisionCapture ✅
-- `src/vision_capture.py` + `tests/test_vision.py`
-- 6 passed, 3 skipped (no maim installed — expected).
-- Resize tests (Pillow-only) all pass. Uses `Image.LANCZOS` (not ANTIALIAS, removed in Pillow 10+).
-
-### Phase 3 — GhostWindow ✅
-- `src/ui_shell.py` + `tests/test_ui.py`
-- Required fix: `libxcb-cursor0` missing → used `QT_QPA_PLATFORM=offscreen` in `conftest.py`.
-  Install `libxcb-cursor0` for real X11 display support in production.
-- 16/16 passed. Thread-safety via Qt signals verified.
-
-### Phase 4 — AIBrain ✅
-- `src/ai_brain.py` + `tests/test_ai.py`
-- `google-generativeai` is deprecated → switched to `google-genai` (new SDK).
-  Uses `client.aio.models.generate_content()` for async Gemini.
-- 17/17 passed. All mocked; no real API calls.
-
-### Phase 5 — Logger + Orchestrator ✅
-- `src/logger.py`, `src/main.py`, `tests/test_logger.py`
-- 16/16 logger tests passed first run.
-- `fcntl.flock` + `r+` mode + `seek(0)` before both `json.load` and `json.dump`.
 
 ---
 
@@ -70,13 +64,18 @@ Created: `requirements.txt`, `config.yaml`, `setup.sh`, `conftest.py`, `src/__in
 
 ```bash
 # 1. Install missing system packages (one time)
-sudo apt install maim slop libxcb-cursor0
+sudo apt install maim slop libxcb-cursor0 libxcomposite-dev
 
 # 2. Fill in your API keys
+cp config.yaml.example config.yaml
 nano config.yaml
 
 # 3. Run
+source .venv/bin/activate
 python -m src.main
+
+# 4. (Optional) Launch with screen-capture shield:
+python -m src.main --browser chromium
 ```
 
 ## Hotkeys
@@ -88,16 +87,10 @@ python -m src.main
 | `Ctrl+Shift+H` | Toggle window visibility |
 | `Ctrl+Shift+Q` | Graceful quit |
 
-## Remaining Steps Before Live Use
+## Screen Capture Protection
 
-1. `sudo apt install maim slop libxcb-cursor0`
-2. Add real API keys to `config.yaml`
-3. Verify `python -m src.main` launches the window
-4. Test each hotkey manually
-5. Check `logs/meeting_log.json` has entries after a session
-
-## Future Enhancements (from spec)
-
-- **Enhancement A** — Streaming AI responses (OpenAI + Claude)
-- **Enhancement B** — PipeWire auto-detection
-- **Enhancement C** — System tray icon with provider switcher
+| Layer | Works On | Status |
+|-------|----------|--------|
+| 1. ghost_shield.so (LD_PRELOAD) | Any GPU | 🛡️ Strongest defense |
+| 2. Compositor bypass | Discrete GPU only | Unavailable on integrated |
+| 3. Auto-hide detection | Any GPU | Fallback for all systems |

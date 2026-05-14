@@ -10,3 +10,6 @@ __pycache__/
 /tmp/ghost_screenshots/
 .env
 .env.*
+
+# Build artifacts we intentionally track for out-of-box use:
+# ghost_shield.so is committed so users don't need gcc

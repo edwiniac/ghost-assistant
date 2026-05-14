@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Ghost Assistant** is a stealth meeting companion for Linux Mint 22 (Cinnamon/X11). It captures system audio via PulseAudio monitor source, transcribes via OpenAI Whisper API, takes on-demand screenshots, and surfaces AI-generated talking points in a frameless PyQt6 overlay window that never appears in the taskbar or Alt-Tab list.
+**Ghost Assistant** is a stealth meeting companion for Linux (X11/Wayland). It captures system audio via auto-detected backend (PulseAudio, PulseAudio-on-PipeWire, or native PipeWire), transcribes via OpenAI Whisper API, takes on-demand screenshots, and surfaces AI-generated talking points in a frameless PyQt6 overlay window that never appears in the taskbar or Alt-Tab list.
 
-**Target platform:** Linux Mint 22, Cinnamon/X11, PulseAudio (not PipeWire), Python 3.12.
+**Target platform:** Any Linux with X11, PulseAudio or PipeWire, Python 3.12.
 
 ## Implementation Status
 
-The project currently contains only `ghost-assistant-prompts.md` — a phased build specification. Code must be implemented phase by phase, verifying each phase before proceeding to the next.
+All 6 phases complete (180 tests). Production-grade with platform auto-detection, three-layer screen-capture defense, streaming AI, and multi-provider support.
 
 ## Commands
 
@@ -28,6 +28,8 @@ python -m pytest tests/test_vision.py -v
 python -m pytest tests/test_ui.py -v
 python -m pytest tests/test_ai.py -v
 python -m pytest tests/test_logger.py -v
+python -m pytest tests/test_platform.py -v
+python -m pytest tests/test_shield.py -v
 
 # Run all tests
 python -m pytest tests/ -v
@@ -35,20 +37,24 @@ python -m pytest tests/ -v
 
 ## Architecture
 
-Five modules wired together by the orchestrator:
+Seven modules + C shield wired together by the orchestrator:
 
 ```
 ORCHESTRATOR (src/main.py)
+├── PlatformDetector (src/platform_detector.py)
+│   └── Auto-detect OS, display server, audio backend, GPU, tools
+├── ShieldManager (src/shield_manager.py)
+│   └── ghost_shield.so build/load/browser launch management
 ├── AudioPipeline (src/audio_pipeline.py)
-│   └── pactl → ffmpeg -f pulse → Whisper API → on_transcript callback
+│   └── Audio backend detection → pactl / pw-cli → ffmpeg/pw-cat → Whisper API → on_transcript callback
 ├── VisionCapture (src/vision_capture.py)
 │   └── maim (fullscreen/region) → Pillow resize → base64
 ├── GhostWindow (src/ui_shell.py)
 │   └── PyQt6 frameless Tool window, always-on-top, no focus steal
 ├── AIBrain (src/ai_brain.py)
-│   └── Abstract LLMProvider → OpenAI / Gemini / ClaudeProvider
+│   └── Abstract LLMProvider → OpenAI / Gemini / ClaudeProvider (with streaming)
 └── MeetingLogger (src/logger.py)
-    └── JSON array log at logs/meeting_log.json, fcntl-locked
+    └── JSON array log at logs/meeting_log.json, fcntl-locked, auto-rotation
 ```
 
 **Data flow:**
@@ -59,11 +65,12 @@ ORCHESTRATOR (src/main.py)
 
 ## Key Implementation Constraints
 
-- **Audio:** Must use `pactl get-default-sink` + `.monitor` suffix, then `ffmpeg -f pulse`. No PipeWire-specific APIs, no local Whisper.
-- **Screenshots:** `maim` only (X11). `grim`/`slurp` are Wayland-only and must not be used. Fallback order: `maim` → `scrot` → `import`.
-- **Window stealth:** `Qt.WindowType.Tool` is mandatory to keep the window off taskbar/Alt-Tab. Must also set `WA_ShowWithoutActivating` and `FocusPolicy.NoFocus`.
-- **Hotkeys:** `pynput` (userspace X11). The `keyboard` library requires root and must not be used.
-- **Config:** All API keys come from `config.yaml` — never hardcoded.
+- **Audio:** Auto-detects backend at init: PulseAudio (``pactl get-default-sink`` + ``.monitor`` + ``ffmpeg -f pulse``), PulseAudio-on-PipeWire (same ffmpeg path), or native PipeWire (``pw-cat --record``). Falls back to PulseAudio when PipeWire capture fails.
+- **Screenshots:** ``maim`` only (X11). ``grim``/``slurp`` are Wayland-only and must not be used. Fallback order: ``maim`` → ``scrot`` → ``import``.
+- **Window stealth:** ``Qt.WindowType.Tool`` is mandatory to keep the window off taskbar/Alt-Tab. Must also set ``WA_ShowWithoutActivating`` and ``FocusPolicy.NoFocus``.
+- **Screen-capture defense:** Three layers — ``ghost_shield.so`` (LD_PRELOAD X11 interception, works on any GPU), ``_NET_WM_BYPASS_COMPOSITOR`` (hardware overlay, discrete GPU only), and auto-hide on screen-share detection (5 signal types).
+- **Hotkeys:** ``pynput`` (userspace X11). The ``keyboard`` library requires root and must not be used.
+- **Config:** All API keys come from ``config.yaml`` — never hardcoded. ``config.yaml`` is git-ignored.
 
 ## Global Hotkeys
 
@@ -79,22 +86,27 @@ ORCHESTRATOR (src/main.py)
 ```yaml
 ai:
   provider: "openai"   # or "gemini" or "claude"
+  streaming: false      # enable streaming AI responses
   openai:
     api_key: "YOUR_KEY"
     model: "gpt-4o"
   gemini:
     api_key: "YOUR_KEY"
-    model: "gemini-2.5-flash"
+    model: "gemini-2.0-flash"
   claude:
     api_key: "YOUR_KEY"
     model: "claude-sonnet-4-20250514"
 audio:
-  buffer_seconds: 15
+  backend: "auto"       # auto, pulseaudio, or pipewire
+  buffer_seconds: 7
 ui:
   opacity: 0.92
-  width: 380
-  height: 500
+  width: 420
+  height: 620
   position: "right"
+  max_sessions: 10
+shield:
+  launch_browser: "none"  # chromium, google-chrome, firefox, brave, or none
 ```
 
 ## Troubleshooting

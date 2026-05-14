@@ -8,6 +8,7 @@ import asyncio
 import base64
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Optional
 
 import anthropic
@@ -92,6 +93,22 @@ class LLMProvider(ABC):
     ) -> str:
         ...
 
+    async def generate_stream(
+        self,
+        messages: list[dict],
+        image_b64: Optional[str] = None,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """Generate with streaming chunks via on_chunk callback.
+
+        Default implementation falls back to non-streaming generate().
+        Providers that support streaming should override this.
+        """
+        full = await self.generate(messages, image_b64)
+        if on_chunk:
+            on_chunk(full)
+        return full
+
 
 # ---------------------------------------------------------------------------
 # OpenAI provider
@@ -103,13 +120,11 @@ class OpenAIProvider(LLMProvider):
         self._client = openai.AsyncOpenAI(api_key=api_key)
         self._model = model
 
-    async def generate(
-        self,
-        messages: list[dict],
-        image_b64: Optional[str] = None,
-    ) -> str:
+    def _build_messages(
+        self, messages: list[dict], image_b64: Optional[str]
+    ) -> list[dict]:
+        """Inject image into the last user message if provided."""
         msgs = list(messages)
-
         if image_b64:
             last = msgs[-1]
             vision_content = [
@@ -120,13 +135,43 @@ class OpenAIProvider(LLMProvider):
                 },
             ]
             msgs = msgs[:-1] + [{"role": "user", "content": vision_content}]
+        return msgs
 
+    async def generate(
+        self,
+        messages: list[dict],
+        image_b64: Optional[str] = None,
+    ) -> str:
+        msgs = self._build_messages(messages, image_b64)
         resp = await self._client.chat.completions.create(
             model=self._model,
             messages=msgs,
             timeout=30,
         )
         return resp.choices[0].message.content or ""
+
+    async def generate_stream(
+        self,
+        messages: list[dict],
+        image_b64: Optional[str] = None,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """Stream completions token-by-token via on_chunk callback."""
+        msgs = self._build_messages(messages, image_b64)
+        stream = await self._client.chat.completions.create(
+            model=self._model,
+            messages=msgs,
+            stream=True,
+            timeout=60,
+        )
+        collected: list[str] = []
+        async for chunk in stream:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if delta and delta.content:
+                collected.append(delta.content)
+                if on_chunk:
+                    on_chunk(delta.content)
+        return "".join(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -193,11 +238,12 @@ class ClaudeProvider(LLMProvider):
         self._client = anthropic.AsyncAnthropic(api_key=api_key)
         self._model = model
 
-    async def generate(
+    def _build_request(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
-    ) -> str:
+        image_b64: Optional[str],
+    ) -> tuple[str, list[dict]]:
+        """Build system text and user content for the Claude API."""
         system_text = next(
             (m["content"] for m in messages if m["role"] == "system"), ""
         )
@@ -218,14 +264,44 @@ class ClaudeProvider(LLMProvider):
         if user_messages:
             content.append({"type": "text", "text": user_messages[-1]["content"]})
 
+        return system_text, [{"role": "user", "content": content}]
+
+    async def generate(
+        self,
+        messages: list[dict],
+        image_b64: Optional[str] = None,
+    ) -> str:
+        system_text, user_content = self._build_request(messages, image_b64)
         resp = await self._client.messages.create(
             model=self._model,
             max_tokens=1024,
             system=system_text,
-            messages=[{"role": "user", "content": content}],
+            messages=user_content,
             timeout=30,
         )
         return resp.content[0].text if resp.content else ""
+
+    async def generate_stream(
+        self,
+        messages: list[dict],
+        image_b64: Optional[str] = None,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """Stream completions via the Claude streaming API."""
+        system_text, user_content = self._build_request(messages, image_b64)
+        collected: list[str] = []
+        with self._client.messages.stream(
+            model=self._model,
+            max_tokens=1024,
+            system=system_text,
+            messages=user_content,
+            timeout=60,
+        ) as stream:
+            for text in stream.text_stream:
+                collected.append(text)
+                if on_chunk:
+                    on_chunk(text)
+        return "".join(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +323,14 @@ class AIBrain:
         Returns a structured meeting summary (topic, decisions, action items).
     switch_provider(name)
         Hot-swaps the active provider at runtime.
+
+    Streaming
+    ---------
+    All three methods accept an optional ``on_chunk`` callback.  When
+    provided, the provider streams response text chunk-by-chunk and the
+    callback is invoked with each piece.  The final accumulated string is
+    still returned as the result.  Set ``ai.streaming: true`` in config.yaml
+    to enable streaming mode in the orchestrator.
     """
 
     # Keep the last N words of transcript to avoid blowing the context window.
@@ -270,11 +354,23 @@ class AIBrain:
         image_b64: Optional[str] = None,
         context: str = "",
         latest_chunk: str = "",
+        on_chunk: Optional[Callable[[str], None]] = None,
     ) -> str:
         """Generate co-pilot suggestions for what was just said.
 
-        latest_chunk: the most recent Whisper segment (the JUST SAID part).
-        transcript:   the full accumulated transcript so far.
+        Parameters
+        ----------
+        transcript : str
+            Full accumulated transcript so far.
+        image_b64 : str, optional
+            Base64-encoded PNG screenshot for vision analysis.
+        context : str
+            Pre-loaded meeting context (e.g. from meeting_context.md).
+        latest_chunk : str
+            Most recent Whisper segment (the JUST SAID part).
+        on_chunk : callable, optional
+            When provided, intermediate text chunks are streamed to this
+            callback.  The full result is still returned.
         """
         transcript = self._truncate_transcript(transcript)
 
@@ -294,7 +390,7 @@ class AIBrain:
             {"role": "system", "content": system_content},
             {"role": "user",   "content": user_content},
         ]
-        return await self._call_with_retry(messages, image_b64)
+        return await self._call_with_retry(messages, image_b64, on_chunk)
 
     async def chat(
         self,
@@ -303,10 +399,25 @@ class AIBrain:
         history: list[dict],
         image_b64: Optional[str] = None,
         context: str = "",
+        on_chunk: Optional[Callable[[str], None]] = None,
     ) -> str:
         """Respond to a direct user question in the context of the transcript.
 
-        history: list of {"role": "user"|"assistant", "content": "..."} turns.
+        Parameters
+        ----------
+        user_message : str
+            The user's question typed in the chat input.
+        transcript : str
+            Full accumulated meeting transcript.
+        history : list[dict]
+            List of {"role": "user"|"assistant", "content": "..."} turns.
+        image_b64 : str, optional
+            Base64-encoded PNG screenshot for vision analysis.
+        context : str
+            Pre-loaded meeting context.
+        on_chunk : callable, optional
+            When provided, intermediate text chunks are streamed to this
+            callback.  The full result is still returned.
         """
         transcript = self._truncate_transcript(transcript)
 
@@ -326,12 +437,26 @@ class AIBrain:
         messages.extend(history[-self._HISTORY_TURN_LIMIT:])
         messages.append({"role": "user", "content": user_message})
 
-        return await self._call_with_retry(messages, image_b64)
+        return await self._call_with_retry(messages, image_b64, on_chunk)
 
-    async def summarize(self, transcript: str, context: str = "") -> str:
+    async def summarize(
+        self,
+        transcript: str,
+        context: str = "",
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
         """Return a structured meeting summary (topic, decisions, action items).
 
         Useful when the user types "summarize" or presses a summary hotkey.
+
+        Parameters
+        ----------
+        transcript : str
+            Full meeting transcript.
+        context : str
+            Pre-loaded meeting context.
+        on_chunk : callable, optional
+            When provided, streams summary chunks to this callback.
         """
         if not transcript.strip():
             return "No transcript captured yet."
@@ -345,7 +470,7 @@ class AIBrain:
             {"role": "system", "content": system_content},
             {"role": "user",   "content": f"TRANSCRIPT:\n{transcript}"},
         ]
-        return await self._call_with_retry(messages, None)
+        return await self._call_with_retry(messages, None, on_chunk)
 
     def load_context(self, filepath: str) -> str:
         """Read a .txt or .md context file. Truncates to 4 000 chars."""
@@ -403,23 +528,35 @@ class AIBrain:
         self,
         messages: list[dict],
         image_b64: Optional[str],
+        on_chunk: Optional[Callable[[str], None]] = None,
     ) -> str:
-        """Call provider with one retry on failure (30 s timeout each)."""
+        """Call provider with one retry on failure.
+
+        When *on_chunk* is set, streaming mode is attempted first.
+        On streaming failure (e.g. network drop mid-stream), falls back
+        to non-streaming on retry for reliability.
+        """
         provider_name = self._config["ai"]["provider"]
 
-        async def _attempt() -> str:
+        async def _attempt(stream: bool = False) -> str:
+            if stream and on_chunk:
+                return await asyncio.wait_for(
+                    self._provider.generate_stream(messages, image_b64, on_chunk),
+                    timeout=60,
+                )
             return await asyncio.wait_for(
                 self._provider.generate(messages, image_b64),
                 timeout=30,
             )
 
         try:
-            return await _attempt()
+            return await _attempt(stream=bool(on_chunk))
         except Exception as e:
             logger.warning(f"{provider_name} API call failed, retrying: {e}")
             await asyncio.sleep(2)
             try:
-                return await _attempt()
+                # Fall back to non-streaming on retry for reliability
+                return await _attempt(stream=False)
             except Exception as e2:
                 logger.error(f"{provider_name} retry also failed: {e2}")
                 return (

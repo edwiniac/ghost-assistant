@@ -11,33 +11,56 @@ screen capture (no PipeWire ScreenCast portal is installed on this system).
 XGetImage captures the compositor's composited framebuffer — every window
 visible on screen is included.
 
-Two-layer defence:
+Three-layer defence strategy:
 
-Layer 1 — _NET_WM_BYPASS_COMPOSITOR=1
+Layer 1 — ghost_shield.so (LD_PRELOAD) — BEST, works on any GPU
+  Intercepts XGetImage/XShmGetImage at the X11 protocol level and blanks
+  Ghost's window region in the returned pixel buffer before the browser
+  reads it.  Active when a browser is launched via ShieldManager.
+  Shows 🛡️ ACTIVE (green) or 🛡️ INACTIVE (grey) badge.
+
+Layer 2 — _NET_WM_BYPASS_COMPOSITOR=1
   If the GPU has available hardware overlay planes, Muffin renders this
   window to a direct plane instead of its composited framebuffer.
   XGetImage misses hardware overlay content.
-  Works on discrete GPUs with overlay plane support; silently ignored on
-  integrated graphics or when no planes are available.
+  Works on discrete GPUs (NVIDIA/AMD); silently ignored on integrated
+  graphics or when no planes are available.
+  Shows STEALTH ● (green) or STEALTH (grey) badge.
 
-Layer 2 — Auto-hide on screen-share detection (reliable fallback)
-  _ScreenShareMonitor polls every 1.5 s using three independent signals:
-    A. X11 window enumeration: Chrome creates a floating "sharing" banner
+Layer 3 — Auto-hide on screen-share detection (reliable fallback)
+  _ScreenShareMonitor polls every 0.5 s using five independent signals:
+    A. X11 window title scan (wmctrl -l) — Chrome sharing banners + picker
     B. xdg-portal D-Bus session objects (covers portal-based capture)
     C. PipeWire Video/Source nodes (covers portal + PipeWire capture)
-  When any signal fires, the window hides itself automatically.
-  When all signals clear, it reappears.
+    D. xdotool window name search (broader regex match, same signals as A)
+    E. Process-based detection (ffmpeg x11grab, GStreamer, etc.)
+
+  Google Meet / Chrome on X11 limitation:
+    Chrome uses XGetImage directly — it creates no OS-level sharing window
+    and no portal/PipeWire nodes, so methods A–E cannot detect it.
+    Fix: open chrome://flags → enable #enable-webrtc-pipewire-capturer →
+    restart Chrome.  This routes Meet's capture through PipeWire/portal,
+    making method C fire immediately.  Until then, use Ctrl+Shift+H to
+    manually hide Ghost before sharing.
+
+  Shows HIDDEN (orange) badge when auto-hide fires.
 
 The green STEALTH badge shows bypass status.
-The orange SHARING badge shows when auto-hide fired.
+The 🛡️ badge shows LD_PRELOAD shield status.
+The orange HIDDEN badge shows when auto-hide fired.
 """
 
 import json
 import re
 import logging
+import struct
 import subprocess
+import threading
 import time
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.shield_manager import ShieldManager
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot, QPoint
 from PyQt6.QtGui import QKeyEvent
@@ -165,12 +188,172 @@ def _md_to_inline_html(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# XRecord-based GetImage interceptor
+# ---------------------------------------------------------------------------
+
+class _XGetImageMonitor:
+    """
+    Uses the X11 RECORD extension to intercept GetImage requests on the root
+    window.  Screen-capture apps call XGetImage on the root window repeatedly
+    at their capture frame rate (15–60 calls/s).  We declare capture active
+    when ≥5 such calls arrive within any 1-second window, and clear it 2 s
+    after the last call.
+
+    Runs in its own daemon thread; ``capturing`` is a thread-safe property.
+    Falls back silently if python-xlib or the RECORD extension is unavailable.
+    """
+
+    _GET_IMAGE_OPCODE = 73
+    _CALL_WINDOW      = 1.0    # seconds — sliding window for rate counting
+    _THRESHOLD        = 5      # calls/window to declare capture active
+    _IDLE_TIMEOUT     = 2.0    # seconds without calls → capture cleared
+    _MIN_DIMENSION    = 200    # pixels — ignore thumbnail/cursor GetImage calls
+
+    def __init__(self) -> None:
+        self._lock      = threading.Lock()
+        self._capturing = False
+        self._last_call = 0.0
+        self._recent: list[float] = []
+        self._record_dpy = None
+        self._ctx        = None
+
+    @property
+    def capturing(self) -> bool:
+        with self._lock:
+            if self._capturing and (time.time() - self._last_call) > self._IDLE_TIMEOUT:
+                self._capturing = False
+            return self._capturing
+
+    def start(self) -> bool:
+        """Start monitoring. Returns True if RECORD extension is available."""
+        try:
+            from Xlib import display as Xdisplay
+            test = Xdisplay.Display()
+            if not test.has_extension("RECORD"):
+                test.close()
+                logger.debug("XGetImageMonitor: RECORD extension unavailable.")
+                return False
+            test.close()
+            t = threading.Thread(target=self._run, daemon=True,
+                                 name="XGetImageMonitor")
+            t.start()
+            logger.info("XGetImageMonitor started (XRecord).")
+            return True
+        except Exception as e:
+            logger.debug(f"XGetImageMonitor unavailable: {e}")
+            return False
+
+    def stop(self) -> None:
+        try:
+            if self._ctx and self._record_dpy:
+                self._record_dpy.record_disable_context(self._ctx)
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        try:
+            from Xlib import display as Xdisplay
+            from Xlib.ext import record
+
+            data_dpy         = Xdisplay.Display()
+            self._record_dpy = Xdisplay.Display()
+            root_id          = data_dpy.screen().root.id
+
+            # MIT-SHM major opcode — modern browsers use XShmGetImage (minor=4)
+            # instead of core GetImage (opcode 73) for performance.  We must
+            # intercept both or screen capture goes undetected.
+            shm_info   = data_dpy.query_extension("MIT-SHM")
+            shm_major  = shm_info.major_opcode if shm_info else 0
+            shm_minor  = 4   # ShmGetImage minor opcode
+            data_dpy.close()
+
+            if shm_major:
+                logger.debug(f"XGetImageMonitor: MIT-SHM major opcode = {shm_major}")
+            else:
+                logger.debug("XGetImageMonitor: MIT-SHM not available; "
+                             "only core GetImage will be intercepted.")
+
+            self._ctx = self._record_dpy.record_create_context(
+                0,
+                [record.AllClients],
+                [{
+                    # Core GetImage (opcode 73)
+                    'core_requests':    (self._GET_IMAGE_OPCODE,
+                                         self._GET_IMAGE_OPCODE),
+                    'core_replies':     (0, 0),
+                    # MIT-SHM ShmGetImage (major=shm_major, minor=4).
+                    # If MIT-SHM is absent shm_major==0; setting (0,0,0,0)
+                    # is a no-op (matches nothing).
+                    'ext_requests':     (shm_major, shm_major,
+                                         shm_minor, shm_minor),
+                    'ext_replies':      (0, 0, 0, 0),
+                    'delivered_events': (0, 0),
+                    'device_events':    (0, 0),
+                    'errors':           (0, 0),
+                    'client_started':   False,
+                    'client_died':      False,
+                }]
+            )
+
+            def handler(reply) -> None:
+                if reply.category != record.FromClient:
+                    return
+                data = reply.data
+                if len(data) < 20:
+                    return
+
+                opcode = data[0]
+
+                # Accept core GetImage (opcode 73) or MIT-SHM ShmGetImage.
+                # Both share the same drawable/width/height byte offsets:
+                #   4-7  drawable XID
+                #   12-13 width (CARD16)
+                #   14-15 height (CARD16)
+                is_core_getimage = (opcode == self._GET_IMAGE_OPCODE)
+                is_shm_getimage  = (shm_major > 0
+                                    and opcode == shm_major
+                                    and len(data) > 1
+                                    and data[1] == shm_minor)
+                if not (is_core_getimage or is_shm_getimage):
+                    return
+
+                endian   = '>' if getattr(reply, 'client_swapped', False) else '<'
+                drawable = struct.unpack_from(f'{endian}I', data, 4)[0]
+                width    = struct.unpack_from(f'{endian}H', data, 12)[0]
+                height   = struct.unpack_from(f'{endian}H', data, 14)[0]
+
+                if (drawable != root_id
+                        or width  < self._MIN_DIMENSION
+                        or height < self._MIN_DIMENSION):
+                    return
+
+                now = time.time()
+                with self._lock:
+                    self._last_call = now
+                    self._recent = [t for t in self._recent
+                                    if now - t < self._CALL_WINDOW]
+                    self._recent.append(now)
+                    if len(self._recent) >= self._THRESHOLD:
+                        self._capturing = True
+
+            self._record_dpy.record_enable_context(self._ctx, handler)
+        except Exception as e:
+            logger.debug(f"XGetImageMonitor run error: {e}")
+        finally:
+            try:
+                if self._ctx and self._record_dpy:
+                    self._record_dpy.record_free_context(self._ctx)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Screen-share detector (background QThread)
 # ---------------------------------------------------------------------------
 
 class _ScreenShareMonitor(QThread):
     """
-    Polls for active screen capture every 1.5 seconds using three independent
+    Polls for active screen capture every 0.5 seconds using five independent
     detection methods.  Emits ``sharing_changed(True)`` when sharing starts,
     ``sharing_changed(False)`` when it stops.
 
@@ -179,7 +362,8 @@ class _ScreenShareMonitor(QThread):
     A. X11 window title scan (``wmctrl -l``)
        Chrome and Chromium create a small banner window when a tab is sharing
        the screen.  The window title contains keywords like "sharing" or
-       "is sharing your screen".
+       "is sharing your screen".  Also catches Chrome's desktop capture picker
+       dialog ("Choose what to share") which IS a separate OS-level window.
 
     B. xdg-portal D-Bus session enumeration
        When the portal has an active ScreenCast session, a session object
@@ -189,29 +373,58 @@ class _ScreenShareMonitor(QThread):
     C. PipeWire ``Video/Source`` node
        When screen sharing goes through PipeWire, a ``Video/Source`` node
        appears (its node.name usually contains "xdg-desktop-portal" or
-       "pipewire-screencapture").
+       "pipewire-screencapture").  Enable via chrome://flags →
+       #enable-webrtc-pipewire-capturer to make this catch Google Meet.
+
+    D. xdotool window name search
+       Broader regex-based window search; catches windows that wmctrl misses
+       and provides a second path for Chrome's "Choose what to share" dialog.
+       Requires ``xdotool`` (``sudo apt install xdotool``).
+
+    E. Process-based screen-capture detection
+       Detects ffmpeg x11grab, GStreamer ximagesource, RecordMyDesktop, and
+       similar tools by examining the process argument list.
     """
 
     sharing_changed = pyqtSignal(bool)   # True = sharing started, False = stopped
 
-    _POLL_INTERVAL = 1.5   # seconds
+    _POLL_INTERVAL = 0.5   # seconds (reduced from 1.5 for faster reaction)
 
-    # Keywords that appear in Chrome's screen-sharing indicator window title
+    # Keywords matched against X11 window titles (case-insensitive).
+    # Covers Chrome/Chromium sharing indicators, the desktop capture picker
+    # dialog ("Choose what to share") that IS a separate OS window, Zoom
+    # sharing banners, and generic screen-capture tool windows.
     _SHARING_KEYWORDS = [
+        # Chrome/Chromium sharing indicators
         "is sharing",
         "you are sharing",
         "sharing your screen",
         "screen sharing",
         "tab sharing",
         "window sharing",
+        "stop sharing",
+        # Chrome desktop capture picker (separate OS-level dialog)
+        "choose what to share",
+        "share your screen",
+        "entire screen",
+        # Zoom
+        "you are screen sharing",
+        "zoom share",
+        "sharing with",
+        # Teams
+        "is being shared",
+        # Generic
+        "screen capture",
     ]
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._active = False
-        self._running = True
+        self._active    = False
+        self._running   = True
+        self._xgetimage = _XGetImageMonitor()
 
     def run(self) -> None:
+        self._xgetimage.start()   # launches its own daemon thread
         while self._running:
             try:
                 now_sharing = self._detect()
@@ -224,15 +437,19 @@ class _ScreenShareMonitor(QThread):
 
     def stop(self) -> None:
         self._running = False
+        self._xgetimage.stop()
         self.wait(3000)
 
     # ------------------------------------------------------------------
 
     def _detect(self) -> bool:
         return (
-            self._check_x11_windows()
-            or self._check_portal_sessions()
-            or self._check_pipewire_video_source()
+            self._xgetimage.capturing               # F: XRecord (O(1), no subprocess)
+            or self._check_x11_windows()            # A
+            or self._check_xdotool_windows()        # D
+            or self._check_portal_sessions()        # B
+            or self._check_pipewire_video_source()  # C
+            or self._check_screen_capture_processes()  # E
         )
 
     def _check_x11_windows(self) -> bool:
@@ -288,6 +505,50 @@ class _ScreenShareMonitor(QThread):
             pass
         return False
 
+    def _check_xdotool_windows(self) -> bool:
+        """D: use xdotool for a broader window-name search.
+
+        ``xdotool search --name`` uses a POSIX ERE, so the single call below
+        is equivalent to running wmctrl for each keyword individually but
+        catches windows that wmctrl's -l output might format differently.
+        Falls back silently if xdotool is not installed.
+        """
+        try:
+            pattern = "sharing|stop sharing|choose what to share|screen capture"
+            r = subprocess.run(
+                ["xdotool", "search", "--any", "--name", pattern],
+                capture_output=True, text=True, timeout=2,
+            )
+            return bool(r.stdout.strip())
+        except FileNotFoundError:
+            return False   # xdotool not installed — silent skip
+        except Exception:
+            return False
+
+    def _check_screen_capture_processes(self) -> bool:
+        """E: detect running screen-capture processes via their argument list.
+
+        Catches ffmpeg x11grab sessions, GStreamer ximagesource pipelines,
+        RecordMyDesktop, and SimpleScreenRecorder when they are actively
+        recording.  Does NOT catch Chrome/Google Meet (they use XGetImage
+        internally, not a visible subprocess flag).
+        """
+        try:
+            r = subprocess.run(
+                ["ps", "-eo", "args"],
+                capture_output=True, text=True, timeout=2,
+            )
+            output = r.stdout.lower()
+            indicators = [
+                "x11grab",             # ffmpeg -f x11grab
+                "ximagesource",        # GStreamer X11 image source
+                "recordmydesktop",
+                "simplescreenrecorder",
+            ]
+            return any(ind in output for ind in indicators)
+        except Exception:
+            return False
+
 
 # ---------------------------------------------------------------------------
 # Chat input widget
@@ -332,11 +593,12 @@ class GhostWindow(QMainWindow):
     clear_requested    = pyqtSignal()
     visibility_toggled = pyqtSignal(bool)
 
-    def __init__(self):
+    def __init__(self, shield_manager: Optional['ShieldManager'] = None):
         super().__init__()
         self._drag_pos: Optional[QPoint] = None
         self._hidden_by_sharing = False   # track auto-hide state
         self._user_hidden = False         # track manual-hide state
+        self._shield_manager = shield_manager
         self._setup_window()
         self._build_ui()
         self._connect_signals()
@@ -362,6 +624,24 @@ class GhostWindow(QMainWindow):
 
     def set_context_info(self, text: str) -> None:
         self._context_sig.emit(text)
+
+    def set_shield_status(self, active: bool, available: bool) -> None:
+        """Update the shield badge in the UI header (thread-safe via signal)."""
+        if active:
+            self._shield_badge.setText("🛡️ ACTIVE")
+            self._shield_badge.setStyleSheet(
+                "color:#44aa44; background:#0d2a0d; border-radius:3px;"
+            )
+        elif available:
+            self._shield_badge.setText("🛡️ INACTIVE")
+            self._shield_badge.setStyleSheet(
+                "color:#555577; background:#111122; border-radius:3px;"
+            )
+        else:
+            self._shield_badge.setText("🛡️")
+            self._shield_badge.setStyleSheet(
+                "color:#444444; background:#0a0a15; border-radius:3px;"
+            )
 
     def toggle_visibility(self) -> None:
         self._toggle_sig.emit()
@@ -405,6 +685,23 @@ class GhostWindow(QMainWindow):
         self._context_label = QLabel("")
         self._context_label.setObjectName("context_label")
 
+        # Shield badge: green = LD_PRELOAD shield active
+        self._shield_badge = QLabel("🛡️")
+        self._shield_badge.setObjectName("badge")
+        self._shield_badge.setStyleSheet(
+            "color:#555577; background:#111122; border-radius:3px;"
+        )
+        self._shield_badge.setToolTip(
+            "LD_PRELOAD screen-capture shield.\n"
+            "🛡️ ACTIVE (green) = browser launched with ghost_shield.so;\n"
+            "  your Ghost window is blanked from XGetImage captures.\n"
+            "🛡️ INACTIVE (grey) = shield .so available but no browser loaded\n"
+            "  with it yet.  Start browser via `--browser` or config.\n"
+            "🛡️ UNAVAILABLE (dark) = ghost_shield.so not built.\n"
+            "  Run setup.sh or: sudo apt install gcc libx11-dev libxext-dev\""
+            "  libxcomposite-dev && cd src && make"
+        )
+
         # Stealth badge: green = bypass compositor active
         self._stealth_badge = QLabel("STEALTH")
         self._stealth_badge.setObjectName("badge")
@@ -412,9 +709,10 @@ class GhostWindow(QMainWindow):
             "color:#2a4a2a; background:#0d1f0d; border-radius:3px;"
         )
         self._stealth_badge.setToolTip(
-            "Screen-capture bypass status.\n"
-            "Green = hardware overlay active (invisible to XGetImage).\n"
-            "Grey = bypass not available on this GPU; auto-hide is your protection."
+            "_NET_WM_BYPASS_COMPOSITOR (Layer 2).\n"
+            "Green ● = hardware overlay active (invisible to XGetImage).\n"
+            "Grey = bypass not available on this integrated GPU;\n"
+            "  Layers 1 (shield) and 3 (auto-hide) are your protection."
         )
 
         # Share badge: shown when auto-hide fires
@@ -424,6 +722,11 @@ class GhostWindow(QMainWindow):
             "color:#aa6600; background:#1a1000; border-radius:3px;"
         )
         self._share_badge.setVisible(False)
+        self._share_badge.setToolTip(
+            "Auto-hide screen-share detection (Layer 3).\n"
+            "Window hidden because screen capture was detected.\n"
+            "Will reappear when sharing stops."
+        )
 
         clear_btn = QPushButton("Clear")
         clear_btn.setFixedWidth(44)
@@ -432,6 +735,7 @@ class GhostWindow(QMainWindow):
         header.addWidget(title)
         header.addWidget(self._context_label)
         header.addStretch()
+        header.addWidget(self._shield_badge)
         header.addWidget(self._stealth_badge)
         header.addWidget(self._share_badge)
         header.addWidget(clear_btn)
@@ -510,6 +814,42 @@ class GhostWindow(QMainWindow):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         QTimer.singleShot(300, self._apply_capture_exclusion)
+        self._write_bounds()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._write_bounds()          # writes 0 0 0 0 — shield blanks nothing
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._write_bounds()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._write_bounds()
+
+    def _write_bounds(self) -> None:
+        """Write current screen bounds to /tmp/.ghost-bounds for ghost_shield.so.
+
+        When visible: writes ``x y w h`` so the shield knows what to blank.
+        When hidden:  writes ``0 0 0 0`` so the shield blanks nothing.
+
+        Uses ShieldManager.write_bounds if available, otherwise writes directly.
+        """
+        try:
+            if self.isVisible():
+                p = self.pos()
+                x, y, w, h = p.x(), p.y(), self.width(), self.height()
+            else:
+                x, y, w, h = 0, 0, 0, 0
+
+            if self._shield_manager is not None:
+                self._shield_manager.write_bounds(x, y, w, h)
+            else:
+                with open("/tmp/.ghost-bounds", "w") as f:
+                    f.write(f"{x} {y} {w} {h}")
+        except Exception:
+            pass
 
     def _apply_capture_exclusion(self) -> None:
         """Set _NET_WM_BYPASS_COMPOSITOR via python-xlib (fallback: xprop)."""

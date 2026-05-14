@@ -1,0 +1,42 @@
+# Ghost Assistant — Configuration
+# Copy this file to config.yaml and fill in your API keys.
+# config.yaml is git-ignored — your keys stay local.
+
+ai:
+  # Active provider: "openai", "gemini", or "claude"
+  provider: "openai"
+
+  # Streaming responses (OpenAI + Claude only; Gemini non-streaming)
+  streaming: false
+
+  openai:
+    api_key: "sk-your-openai-key"
+    model: "gpt-4o"
+
+  gemini:
+    api_key: "AIza-your-gemini-key"
+    model: "gemini-2.0-flash"
+
+  claude:
+    api_key: "sk-ant-your-claude-key"
+    model: "claude-sonnet-4-20250514"
+
+audio:
+  # Audio capture backend: "auto", "pulseaudio", or "pipewire"
+  backend: "auto"
+
+  # Seconds of audio to buffer before transcribing
+  buffer_seconds: 7
+
+ui:
+  opacity: 0.92
+  width: 420
+  height: 620
+  position: "right"
+  # Max chat sessions to keep in logs/ before archiving
+  max_sessions: 10
+
+shield:
+  # Browser to launch with screen-capture shield (LD_PRELOAD)
+  # Options: "chromium", "google-chrome", "firefox", "brave", "none"
+  launch_browser: "none"

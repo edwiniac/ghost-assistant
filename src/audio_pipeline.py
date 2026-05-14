@@ -1,16 +1,22 @@
 """
 Audio capture and transcription module for Ghost Assistant.
 
-Captures system audio via PulseAudio monitor source and transcribes via
-OpenAI Whisper API in a background thread.
+Captures system audio via auto-detected backend (PulseAudio / PipeWire)
+and transcribes via OpenAI Whisper API in a background thread.
+
+Supported backends (auto-detected at init):
+  - PulseAudio (native)      → ``ffmpeg -f pulse``
+  - PipeWire (native)        → ``pw-cat --record``
+  - PulseAudio-on-PipeWire   → ``ffmpeg -f pulse`` (compat layer)
 
 Design — raw PCM pipeline
 --------------------------
-ffmpeg outputs raw signed-16-bit little-endian mono PCM (``-f s16le``),
-NOT a WAV stream.  This solves the "broken-after-first-chunk" problem:
-a WAV stream has a file-size header written once at stream start; when
-we reset the buffer between flush intervals the subsequent chunks contain
-only raw PCM with no header, making Whisper return garbage or fail silently.
+The capture subprocess outputs raw signed-16-bit little-endian mono PCM
+(``-f s16le`` for ffmpeg, ``--format=s16`` for pw-cat), NOT a WAV stream.
+This solves the "broken-after-first-chunk" problem: a WAV stream has a
+file-size header written once at stream start; when we reset the buffer
+between flush intervals the subsequent chunks contain only raw PCM with
+no header, making Whisper return garbage or fail silently.
 
 Instead we accumulate raw PCM in a ``bytearray``, then wrap it in a
 proper WAV container (Python's ``wave`` stdlib module) immediately before
@@ -19,12 +25,14 @@ how many flush cycles have occurred.
 """
 
 import io
+import logging
+import shutil
 import struct
 import subprocess
 import threading
 import time
 import wave
-import logging
+from enum import Enum
 from typing import Callable, Optional
 
 import openai
@@ -32,7 +40,7 @@ import openai
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# PCM stream constants  (must match the ffmpeg -ar / -ac / format flags)
+# PCM stream constants  (must match the capture backend flags)
 # ---------------------------------------------------------------------------
 SAMPLE_RATE   = 16_000          # Hz
 CHANNELS      = 1               # mono
@@ -47,7 +55,18 @@ SILENCE_RMS_THRESHOLD: float = 150.0
 
 
 # ---------------------------------------------------------------------------
-# Module-level helpers
+# Audio backend enum
+# ---------------------------------------------------------------------------
+
+class AudioBackend(Enum):
+    """Available audio capture backends."""
+    PULSEAUDIO = "pulseaudio"
+    PIPEWIRE = "pipewire"
+    PULSEAUDIO_ON_PIPEWIRE = "pulseaudio-on-pipewire"
+
+
+# ---------------------------------------------------------------------------
+# Module-level helpers  (backend-agnostic — do NOT modify)
 # ---------------------------------------------------------------------------
 
 def _make_wav(pcm_data: bytes) -> bytes:
@@ -84,20 +103,86 @@ def _is_silence(pcm_data: bytes, threshold: float = SILENCE_RMS_THRESHOLD) -> bo
 
 
 # ---------------------------------------------------------------------------
+# Backend detection (static helpers)
+# ---------------------------------------------------------------------------
+
+def detect_audio_backend() -> AudioBackend:
+    """Auto-detect the running audio subsystem.
+
+    Detection order:
+    1. ``pactl info`` → check for "on PipeWire" in Server Name
+    2. ``pw-cli info`` → check if PipeWire daemon is responding
+    3. ``pactl info`` → pure PulseAudio
+    4. Fall back to PulseAudio if pactl exists on PATH
+    """
+    # Check for PulseAudio-on-PipeWire via pactl
+    try:
+        result = subprocess.run(
+            ["pactl", "info"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            stdout_lower = result.stdout.lower()
+            if "server name" in stdout_lower and "pipewire" in stdout_lower:
+                logger.info("Audio backend: PulseAudio-on-PipeWire (compat layer)")
+                return AudioBackend.PULSEAUDIO_ON_PIPEWIRE
+            if "server name" in stdout_lower:
+                logger.info("Audio backend: Pure PulseAudio")
+                return AudioBackend.PULSEAUDIO
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    # Check for native PipeWire
+    try:
+        result = subprocess.run(
+            ["pw-cli", "info"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0 and "PipeWire" in result.stdout:
+            logger.info("Audio backend: Native PipeWire")
+            return AudioBackend.PIPEWIRE
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    # Check if pactl is at least on PATH (PulseAudio fallback)
+    if shutil.which("pactl"):
+        logger.info("Audio backend: PulseAudio (pactl on PATH, server status unknown)")
+        return AudioBackend.PULSEAUDIO
+
+    # Last resort
+    logger.warning("No audio backend detected — will try PulseAudio on start()")
+    return AudioBackend.PULSEAUDIO
+
+
+def _check_pipewire_tools() -> bool:
+    """Return True if native PipeWire recording tools are available."""
+    has_pw_cat = shutil.which("pw-cat") is not None
+    has_pw_record = shutil.which("pw-record") is not None
+    return has_pw_cat or has_pw_record
+
+
+# ---------------------------------------------------------------------------
 # AudioPipeline
 # ---------------------------------------------------------------------------
 
 class AudioPipeline:
     """
-    Captures system audio from the default PulseAudio monitor source and
-    transcribes it using the OpenAI Whisper API.
+    Captures system audio from the default monitor source and transcribes
+    it using the OpenAI Whisper API.
+
+    Backend selection
+    -----------------
+    The ``backend`` parameter accepts ``"auto"`` (default), ``"pulseaudio"``,
+    or ``"pipewire"``.  When set to ``"auto"``, the backend is detected at
+    init time using ``detect_audio_backend()``.  Set it explicitly to force
+    a particular capture path.
 
     Threading model
     ---------------
     ``start()`` spawns a single daemon thread (``AudioPipelineThread``) that
-    reads raw PCM from ffmpeg's stdout into ``_pcm_buf``.  Every
-    ``buffer_seconds`` the captured PCM is flushed: wrapped in WAV and sent
-    to Whisper.  All buffer access is protected by ``_lock``.
+    reads raw PCM from the capture subprocess's stdout into ``_pcm_buf``.
+    Every ``buffer_seconds`` the captured PCM is flushed: wrapped in WAV and
+    sent to Whisper.  All buffer access is protected by ``_lock``.
 
     Callbacks (called from the background thread)
     ---------------------------------------------
@@ -110,6 +195,7 @@ class AudioPipeline:
         self,
         api_key: str,
         buffer_seconds: int = 5,
+        backend: str = "auto",
         on_transcript: Optional[Callable[[str], None]] = None,
         on_transcribing: Optional[Callable[[], None]] = None,
     ):
@@ -118,6 +204,27 @@ class AudioPipeline:
         self._on_transcript   = on_transcript
         self._on_transcribing = on_transcribing
 
+        # Resolve backend
+        if backend == "auto":
+            self._backend = detect_audio_backend()
+        else:
+            try:
+                self._backend = AudioBackend(backend)
+            except ValueError:
+                logger.warning(
+                    "Unknown audio backend '%s' — falling back to auto-detection.",
+                    backend,
+                )
+                self._backend = detect_audio_backend()
+
+        # Validate tools for the selected backend
+        if self._backend == AudioBackend.PIPEWIRE:
+            if not _check_pipewire_tools():
+                logger.warning(
+                    "PipeWire backend selected but pw-cat/pw-record not found — "
+                    "will attempt fallback to PulseAudio compat at start()."
+                )
+
         self._client = openai.OpenAI(api_key=api_key)
 
         self._lock    = threading.Lock()
@@ -125,12 +232,22 @@ class AudioPipeline:
         self._full_transcript: list[str] = []
 
         self._running      = False
-        self._ffmpeg_proc: Optional[subprocess.Popen] = None
+        self._capture_proc: Optional[subprocess.Popen] = None
         self._thread:      Optional[threading.Thread]  = None
+
+        logger.info(
+            "AudioPipeline initialised — backend: %s, buffer: %ds",
+            self._backend.value, self._buffer_seconds,
+        )
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @property
+    def backend(self) -> AudioBackend:
+        """The resolved audio backend in use."""
+        return self._backend
 
     def start(self) -> None:
         """Begin audio capture and the continuous transcription loop."""
@@ -138,7 +255,7 @@ class AudioPipeline:
             return
         monitor_source = self._get_monitor_source()
         self._running = True
-        self._ffmpeg_proc = self._start_ffmpeg(monitor_source)
+        self._capture_proc = self._start_capture(monitor_source)
         self._thread = threading.Thread(
             target=self._capture_loop,
             args=(monitor_source,),
@@ -146,18 +263,21 @@ class AudioPipeline:
             name="AudioPipelineThread",
         )
         self._thread.start()
-        logger.info(f"AudioPipeline started — source: {monitor_source}")
+        logger.info(
+            "AudioPipeline started — backend: %s, source: %s",
+            self._backend.value, monitor_source,
+        )
 
     def stop(self) -> None:
-        """Stop audio capture and clean up the ffmpeg subprocess."""
+        """Stop audio capture and clean up the capture subprocess."""
         self._running = False
-        if self._ffmpeg_proc:
-            self._ffmpeg_proc.terminate()
+        if self._capture_proc:
+            self._capture_proc.terminate()
             try:
-                self._ffmpeg_proc.wait(timeout=5)
+                self._capture_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._ffmpeg_proc.kill()
-            self._ffmpeg_proc = None
+                self._capture_proc.kill()
+            self._capture_proc = None
         if self._thread:
             self._thread.join(timeout=10)
             self._thread = None
@@ -196,38 +316,123 @@ class AudioPipeline:
             return " ".join(self._full_transcript)
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Monitor source discovery
     # ------------------------------------------------------------------
 
     def _get_monitor_source(self) -> str:
-        """Return the PulseAudio monitor source for the current default sink."""
+        """Return the monitor source name for the default audio sink.
+
+        Uses ``pactl`` (works for PulseAudio, PulseAudio-on-PipeWire,
+        and PipeWire-with-pulse-compat).  When pactl is unavailable
+        (pure PipeWire), uses ``pw-cli`` to discover the monitor node.
+        """
+        # Primary path: pactl (covers PA, PA-on-PW, PW-with-compat)
         try:
             result = subprocess.run(
                 ["pactl", "get-default-sink"],
                 capture_output=True, text=True, timeout=5,
             )
-            sink = result.stdout.strip()
-        except FileNotFoundError:
-            raise RuntimeError(
-                "pactl not found — install pulseaudio-utils:\n"
-                "  sudo apt install pulseaudio-utils"
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("pactl timed out discovering audio sink.")
+            if result.returncode == 0 and result.stdout.strip():
+                sink = result.stdout.strip()
+                return sink + ".monitor"
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
 
-        if not sink:
-            raise RuntimeError(
-                "No default audio sink found.  Play audio in your meeting tab "
-                "first so PulseAudio registers an active sink, then restart."
-            )
-        return sink + ".monitor"
+        # Fallback for pure PipeWire without pulse compat
+        if self._backend == AudioBackend.PIPEWIRE:
+            sink = self._get_pipewire_default_sink()
+            if sink:
+                return sink + ".monitor"
 
-    def _start_ffmpeg(self, monitor_source: str) -> subprocess.Popen:
+        raise RuntimeError(
+            "Could not discover audio monitor source. "
+            "Install pulseaudio-utils (pactl) or ensure PipeWire is running:\n"
+            "  sudo apt install pulseaudio-utils    # Debian/Ubuntu/Mint\n"
+            "  sudo dnf install pulseaudio-utils    # Fedora"
+        )
+
+    def _get_pipewire_default_sink(self) -> Optional[str]:
+        """Discover the default audio sink via native PipeWire metadata.
+
+        Returns the sink node name (e.g. "alsa_output.pci-...") or None.
+        """
+        # Try wpctl (WirePlumber) first — most common on modern distros
+        result = self._run_cmd(["wpctl", "status"])
+        if result and result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if "Sinks:" in line:
+                    # wpctl marks the default with "*"
+                    # The sink line looks like: " *  47. alsa_output.pci-..."
+                    # We need to get the node name; let's parse the ID
+                    pass
+            # Actually use `wpctl inspect @DEFAULT_AUDIO_SINK@`
+            result2 = self._run_cmd(
+                ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"], check=False,
+            )
+            if result2 and result2.returncode == 0:
+                for line in result2.stdout.splitlines():
+                    if "node.name" in line:
+                        val = line.split("=", 1)[-1].strip().strip('"')
+                        if val:
+                            return val
+
+        # Try pw-metadata
+        result = self._run_cmd(
+            ["pw-metadata", "0", "default.audio.sink"], check=False,
+        )
+        if result and result.returncode == 0:
+            for line in result.stdout.splitlines():
+                parts = line.strip().split()
+                # pw-metadata output typically has name/value pairs
+                for part in parts:
+                    if "alsa_output" in part or "bluez" in part:
+                        return part.strip('"').strip("'")
+
+        # Try pw-dump to find the default sink
+        result = self._run_cmd(["pw-dump"], check=False)
+        if result and result.returncode == 0:
+            import json
+            try:
+                data = json.loads(result.stdout)
+                for obj in data:
+                    props = obj.get("info", {}).get("props", {})
+                    node_name = props.get("node.name", "")
+                    media_class = props.get("media.class", "")
+                    if media_class == "Audio/Sink" and node_name:
+                        return node_name
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Capture subprocess (dispatched by backend)
+    # ------------------------------------------------------------------
+
+    def _start_capture(self, monitor_source: str) -> subprocess.Popen:
+        """Launch the appropriate capture subprocess for the current backend.
+
+        Routes to ``_start_pulse_capture`` or ``_start_pipewire_capture``.
+        """
+        if self._backend == AudioBackend.PIPEWIRE:
+            if _check_pipewire_tools():
+                try:
+                    return self._start_pipewire_capture(monitor_source)
+                except Exception as e:
+                    logger.warning(
+                        "PipeWire native capture failed: %s — falling back to PulseAudio.", e
+                    )
+
+        # Default / fallback: PulseAudio (native or compat layer)
+        return self._start_pulse_capture(monitor_source)
+
+    def _start_pulse_capture(self, monitor_source: str) -> subprocess.Popen:
         """Launch ffmpeg writing raw 16-bit LE mono PCM to stdout.
 
-        Using ``-f s16le`` (raw PCM, no container) means every byte piped
-        out is usable audio data — there is no WAV header to worry about
-        when we reset the accumulation buffer between flush intervals.
+        Uses ``-f pulse`` PulseAudio input.  ``-f s16le`` (raw PCM, no
+        container) means every byte piped out is usable audio data — there
+        is no WAV header to worry about when we reset the accumulation
+        buffer between flush intervals.
         """
         cmd = [
             "ffmpeg", "-y",
@@ -239,30 +444,73 @@ class AudioPipeline:
             "pipe:1",
             "-loglevel", "quiet",
         ]
+        logger.debug("Starting PulseAudio capture: %s", " ".join(cmd))
         return subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
 
+    def _start_pipewire_capture(self, monitor_source: str) -> subprocess.Popen:
+        """Launch pw-cat writing raw 16-bit LE mono PCM to stdout.
+
+        Uses PipeWire's native ``pw-cat --record`` tool.  Output format
+        is identical to the PulseAudio path: raw s16 LE mono PCM.
+        """
+        # Prefer pw-cat over pw-record (pw-cat is more universal)
+        if shutil.which("pw-cat"):
+            cmd = [
+                "pw-cat", "--record",
+                "--rate", str(SAMPLE_RATE),
+                "--channels", str(CHANNELS),
+                "--format", "s16",
+                "--target", monitor_source,
+                "-",                # stdout
+            ]
+        elif shutil.which("pw-record"):
+            cmd = [
+                "pw-record",
+                "--rate", str(SAMPLE_RATE),
+                "--channels", str(CHANNELS),
+                "--format", "s16",
+                "--target", monitor_source,
+                "-",                # stdout
+            ]
+        else:
+            raise RuntimeError(
+                "No PipeWire recording tool found. "
+                "Install pipewire-utils or pipewire-jack."
+            )
+
+        logger.debug("Starting PipeWire capture: %s", " ".join(cmd))
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    # ------------------------------------------------------------------
+    # Capture loop (backend-agnostic)
+    # ------------------------------------------------------------------
+
     def _capture_loop(self, monitor_source: str) -> None:
-        """Background thread: read PCM chunks from ffmpeg, flush on interval."""
+        """Background thread: read PCM chunks from capture subprocess, flush on interval."""
         READ_SIZE = 8192   # ~0.25 s per read at 16 kHz mono 16-bit
         deadline  = time.monotonic() + self._buffer_seconds
 
         while self._running:
-            # Restart ffmpeg if it died unexpectedly
-            if self._ffmpeg_proc.poll() is not None:
-                logger.warning("ffmpeg process died — attempting restart…")
+            # Restart capture if it died unexpectedly
+            if self._capture_proc.poll() is not None:
+                logger.warning("Capture process died — attempting restart…")
                 try:
-                    self._ffmpeg_proc = self._start_ffmpeg(monitor_source)
+                    self._capture_proc = self._start_capture(monitor_source)
                 except Exception as e:
-                    logger.error(f"ffmpeg restart failed: {e}")
+                    logger.error(f"Capture restart failed: {e}")
                     self._running = False
                     break
 
             try:
-                chunk = self._ffmpeg_proc.stdout.read(READ_SIZE)
+                chunk = self._capture_proc.stdout.read(READ_SIZE)
             except Exception:
                 break
 
@@ -330,3 +578,25 @@ class AudioPipeline:
             except Exception as e2:
                 logger.error(f"Whisper API retry also failed: {e2}")
                 return ""
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _run_cmd(
+        cmd: list[str],
+        check: bool = False,
+        timeout: float = 5.0,
+    ) -> Optional[subprocess.CompletedProcess]:
+        """Run a command and return the CompletedProcess, or None on failure."""
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=check,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, PermissionError):
+            return None
