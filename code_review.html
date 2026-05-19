@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ghost Assistant — Senior Staff Code Review</title>
+<style>
+  :root {
+    --bg:       #0f1117;
+    --surface:  #1a1d27;
+    --surface2: #22263a;
+    --border:   #2c3055;
+    --accent:   #4a90d9;
+    --red:      #e05555;
+    --orange:   #d9843a;
+    --yellow:   #c8b84a;
+    --green:    #4aae6e;
+    --purple:   #9b6fe0;
+    --text:     #d8e0f0;
+    --muted:    #8896b0;
+    --code-bg:  #111420;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.65;
+    padding: 40px 24px;
+    max-width: 1060px;
+    margin: 0 auto;
+  }
+  h1 { font-size: 2rem; color: #e8f0ff; margin-bottom: 4px; }
+  h2 { font-size: 1.3rem; color: var(--accent); margin: 36px 0 14px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  h3 { font-size: 1.05rem; margin: 20px 0 8px; }
+  p  { margin-bottom: 10px; }
+  a  { color: var(--accent); }
+
+  .meta { color: var(--muted); font-size: 12px; margin-bottom: 32px; }
+  .meta span { margin-right: 18px; }
+
+  /* Executive summary card */
+  .exec-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 8px;
+    padding: 20px 24px;
+    margin-bottom: 36px;
+  }
+  .exec-box p { margin-bottom: 6px; }
+
+  /* Issue cards */
+  .issue {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 20px;
+    overflow: hidden;
+  }
+  .issue-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface2);
+  }
+  .severity {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    padding: 3px 9px;
+    border-radius: 4px;
+    white-space: nowrap;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+  .sev-critical { background: #3a1010; color: var(--red);    border: 1px solid #5a2020; }
+  .sev-high     { background: #2e1a08; color: var(--orange); border: 1px solid #5a3618; }
+  .sev-medium   { background: #2a250a; color: var(--yellow); border: 1px solid #504a18; }
+  .sev-low      { background: #0f1e16; color: var(--green);  border: 1px solid #1e3a2a; }
+  .sev-info     { background: #151530; color: var(--purple); border: 1px solid #2a2858; }
+
+  .issue-title { font-weight: 600; font-size: 15px; line-height: 1.4; color: #e0e8ff; }
+  .issue-loc   { font-size: 11px; color: var(--muted); font-family: "Consolas", "Courier New", monospace; margin-top: 2px; }
+
+  .issue-body { padding: 16px 18px; }
+  .issue-body p { margin-bottom: 10px; }
+  .issue-body p:last-child { margin-bottom: 0; }
+
+  /* Code blocks */
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 14px 16px;
+    overflow-x: auto;
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 12.5px;
+    line-height: 1.55;
+    margin: 12px 0;
+  }
+  code {
+    font-family: "Consolas", "Courier New", monospace;
+    font-size: 12.5px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 1px 5px;
+  }
+
+  /* Diff-style highlights */
+  .diff-remove { color: #e05555; background: rgba(224,85,85,.08); display: block; }
+  .diff-add    { color: #4aae6e; background: rgba(74,174,110,.08); display: block; }
+  .diff-ctx    { color: var(--muted); display: block; }
+
+  /* Score table */
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+  th, td { text-align: left; padding: 9px 14px; border: 1px solid var(--border); }
+  th { background: var(--surface2); color: var(--accent); font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
+  tr:nth-child(even) td { background: rgba(255,255,255,.02); }
+  .score-bar { display: inline-block; height: 8px; background: var(--accent); border-radius: 4px; vertical-align: middle; margin-right: 8px; }
+
+  /* Edge-cases list */
+  ul.edge { list-style: none; padding: 0; }
+  ul.edge li { display: flex; gap: 10px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; }
+  ul.edge li::before { content: "⚠"; color: var(--yellow); font-size: 16px; flex-shrink: 0; }
+
+  /* Recommendation list */
+  ol.recs { padding-left: 0; counter-reset: rec; }
+  ol.recs li { counter-increment: rec; display: flex; gap: 14px; margin-bottom: 10px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+  ol.recs li::before { content: counter(rec); width: 24px; height: 24px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; border-radius: 50%; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+
+  /* Section divider */
+  .section-tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 3px 10px;
+    border-radius: 4px;
+    margin-bottom: 16px;
+    text-transform: uppercase;
+  }
+  .tag-critical { background: #3a1010; color: var(--red); border: 1px solid #5a2020; }
+  .tag-medium   { background: #2a250a; color: var(--yellow); border: 1px solid #504a18; }
+  .tag-low      { background: #0f1e16; color: var(--green); border: 1px solid #1e3a2a; }
+
+  .label-good   { color: var(--green); font-weight: 600; }
+  .label-bad    { color: var(--red);   font-weight: 600; }
+  .label-warn   { color: var(--orange); font-weight: 600; }
+</style>
+</head>
+<body>
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- HEADER                                                                  -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h1>Ghost Assistant — Code Review</h1>
+<div class="meta">
+  <span>Reviewer: Senior Staff Engineer · AI/Systems</span>
+  <span>Scope: Full Codebase (8 modules · 7 test suites · ~3,900 LOC)</span>
+  <span>Date: 2026-05-19</span>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- EXECUTIVE SUMMARY                                                       -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<div class="exec-box">
+  <h3 style="color:#aaccff; margin:0 0 10px;">Executive Summary</h3>
+  <p>
+    Ghost Assistant is a well-architected, production-grade Linux stealth tool with three genuinely novel
+    engineering contributions: a raw-PCM capture pipeline that solves WAV-header corruption across flush
+    cycles, a three-layer screen-capture defense strategy (LD_PRELOAD + compositor bypass + XRecord-based
+    auto-hide), and a clean multi-provider LLM abstraction with hot-swap capability. The codebase is
+    coherent, modular, and accompanied by 180 tests.
+  </p>
+  <p>
+    <span class="label-bad">Two runtime-breaking bugs</span> demand immediate attention before shipping:
+    (1) <code>ClaudeProvider.generate_stream()</code> calls an <em>async</em> context manager with a
+    synchronous <code>with</code> statement — the Claude streaming path is silently broken — and
+    (2) <code>_run_ai()</code> calls <code>asyncio.set_event_loop()</code> from concurrent worker threads,
+    creating a thread-global state race.
+    Beyond these, several medium-priority architectural patterns — an unbounded in-memory transcript,
+    a new <code>genai.Client</code> per AI call, and non-atomic bounds-file writes — should be addressed
+    to ensure reliability at scale.
+  </p>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 1 — CRITICAL                                                    -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>1. Critical Security &amp; Bug Fixes <small style="font-size:12px;color:var(--muted);">(High Priority — Fix Before Ship)</small></h2>
+<div class="section-tag tag-critical">CRITICAL / BUG</div>
+
+<!-- ISSUE C1 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-critical">CRITICAL BUG</div>
+    <div>
+      <div class="issue-title">C1 — Claude streaming path uses sync context manager on AsyncAnthropic</div>
+      <div class="issue-loc">src/ai_brain.py : 237–238, 293–303</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>ClaudeProvider.__init__</code> creates <code>anthropic.AsyncAnthropic(api_key=…)</code> (line 238).
+      <code>AsyncAnthropic.messages.stream()</code> returns an <strong>async context manager</strong>
+      (<code>AsyncMessageStreamManager</code>), not a synchronous one. Using <code>with</code> instead
+      of <code>async with</code> means <code>__enter__</code> is never called; the loop body receives the
+      unawaited manager object and the <code>for text in stream.text_stream</code> line raises a
+      <code>TypeError</code> at runtime. The Claude streaming path is <span class="label-bad">completely broken</span>.
+    </p>
+    <pre>
+<span class="diff-ctx"># ai_brain.py : 293 — BROKEN</span>
+<span class="diff-remove">    with self._client.messages.stream(          # ← self._client is AsyncAnthropic!</span>
+<span class="diff-remove">        model=self._model, max_tokens=1024,</span>
+<span class="diff-remove">        system=system_text, messages=user_content,</span>
+<span class="diff-remove">        timeout=60,</span>
+<span class="diff-remove">    ) as stream:</span>
+<span class="diff-remove">        for text in stream.text_stream:         # ← sync iteration on async stream</span>
+<span class="diff-remove">            collected.append(text)</span>
+
+<span class="diff-add">    async with self._client.messages.stream(    # ← correct: async context manager</span>
+<span class="diff-add">        model=self._model, max_tokens=1024,</span>
+<span class="diff-add">        system=system_text, messages=user_content,</span>
+<span class="diff-add">        timeout=60,</span>
+<span class="diff-add">    ) as stream:</span>
+<span class="diff-add">        async for text in stream.text_stream:   # ← correct: async iteration</span>
+<span class="diff-add">            collected.append(text)</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE C2 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-critical">CRITICAL RACE</div>
+    <div>
+      <div class="issue-title">C2 — asyncio.set_event_loop() called from concurrent worker threads</div>
+      <div class="issue-loc">src/main.py : 63–70</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>_run_ai()</code> is submitted to a <code>ThreadPoolExecutor(max_workers=2)</code>. Two
+      simultaneous AI calls (e.g., an audio transcript firing while the user submits a chat message)
+      will each call <code>asyncio.set_event_loop(new_loop)</code> on the same thread-local slot —
+      the second call overwrites the first thread's event loop reference. Any code inside the first
+      coroutine that calls <code>asyncio.get_event_loop()</code> will receive the wrong loop,
+      causing subtle failures or silent hangs.
+    </p>
+    <p>
+      The fix is to use <code>asyncio.run()</code> (Python 3.7+), which manages its own loop lifecycle
+      without touching thread-global state, and is the idiomatically correct approach.
+    </p>
+    <pre>
+<span class="diff-ctx"># main.py : 63 — current (unsafe)</span>
+<span class="diff-remove">def _run_ai(coro) -> str:</span>
+<span class="diff-remove">    loop = asyncio.new_event_loop()</span>
+<span class="diff-remove">    asyncio.set_event_loop(loop)  # ← mutates thread-global state; races with other workers</span>
+<span class="diff-remove">    try:</span>
+<span class="diff-remove">        return loop.run_until_complete(coro)</span>
+<span class="diff-remove">    finally:</span>
+<span class="diff-remove">        loop.close()</span>
+
+<span class="diff-add">def _run_ai(coro) -> str:</span>
+<span class="diff-add">    return asyncio.run(coro)  # ← safe: own loop per call, no global state mutation</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE C3 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-high">HIGH — PERF BUG</div>
+    <div>
+      <div class="issue-title">C3 — GeminiProvider creates a new HTTP client on every AI call</div>
+      <div class="issue-loc">src/ai_brain.py : 193–228</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>genai.Client(api_key=self._api_key)</code> is instantiated inside <code>generate()</code>
+      (line 201), not in <code>__init__</code>. Every AI call tears down and recreates the underlying
+      HTTP connection pool, TLS session, and authentication state. On a Gemini 2.0 Flash backend
+      averaging one call per ~7 seconds, this is 500+ client constructions per hour, each with a
+      fresh TCP/TLS handshake penalty of 150–400 ms. It also inhibits connection reuse, which
+      Gemini's API explicitly supports via persistent HTTP/2 sessions.
+    </p>
+    <pre>
+<span class="diff-ctx"># ai_brain.py — GeminiProvider</span>
+<span class="diff-remove">def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):</span>
+<span class="diff-remove">    ...                                  # ← no client created here</span>
+<span class="diff-remove">    self._api_key = api_key</span>
+
+<span class="diff-remove">async def generate(self, messages, image_b64=None) -> str:</span>
+<span class="diff-remove">    import google.genai as genai</span>
+<span class="diff-remove">    client = genai.Client(api_key=self._api_key)  # ← NEW CLIENT EVERY CALL</span>
+
+<span class="diff-add">def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):</span>
+<span class="diff-add">    import google.genai as genai</span>
+<span class="diff-add">    self._client = genai.Client(api_key=api_key)  # ← create once</span>
+<span class="diff-add">    self._model  = model</span>
+
+<span class="diff-add">async def generate(self, messages, image_b64=None) -> str:</span>
+<span class="diff-add">    from google.genai import types as gtypes</span>
+<span class="diff-add">    ...                                  # ← use self._client</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE C4 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-high">HIGH — SECURITY</div>
+    <div>
+      <div class="issue-title">C4 — Shell injection surface in is_active() via shell=True with string interpolation</div>
+      <div class="issue-loc">src/shield_manager.py : 365–369</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>is_active()</code> constructs a shell command string using an f-string that interpolates
+      <code>str(self._so_path)</code>, then executes it with <code>shell=True</code>. While the
+      <code>_so_path</code> is derived from <code>Path(__file__)</code> and is therefore internally
+      controlled, any path containing shell metacharacters (spaces, backticks, semicolons) — possible
+      if the repo is cloned to e.g. <code>/home/user/my projects/ghost-assistant</code> — would
+      allow command injection.
+    </p>
+    <pre>
+<span class="diff-ctx"># shield_manager.py : 365 — current (uses shell=True + interpolation)</span>
+<span class="diff-remove">result = subprocess.run(</span>
+<span class="diff-remove">    f'grep -lFq "{so}" /proc/*/maps 2>/dev/null',</span>
+<span class="diff-remove">    capture_output=True, timeout=5,</span>
+<span class="diff-remove">    shell=True, executable="/bin/bash",</span>
+<span class="diff-remove">)</span>
+
+<span class="diff-add">import glob, shlex</span>
+<span class="diff-add">maps_files = glob.glob("/proc/*/maps")</span>
+<span class="diff-add">if not maps_files:</span>
+<span class="diff-add">    return False</span>
+<span class="diff-add">result = subprocess.run(</span>
+<span class="diff-add">    ["grep", "-lFq", so, *maps_files],    # ← no shell, no injection surface</span>
+<span class="diff-add">    capture_output=True, timeout=5,</span>
+<span class="diff-add">)</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE C5 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-high">HIGH — DATA RACE</div>
+    <div>
+      <div class="issue-title">C5 — conversation_history mutated from worker threads without synchronization</div>
+      <div class="issue-loc">src/main.py : 131, 197–198, 227</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>conversation_history</code> is a plain <code>list</code> shared across two
+      <code>ThreadPoolExecutor</code> workers. Inside <code>_task()</code> (dispatched by both
+      <code>_dispatch_chat</code> and <code>_dispatch_suggestions</code>), the list is both
+      <strong>read</strong> (<code>list(conversation_history)</code>) and
+      <strong>written</strong> (<code>conversation_history.append(…)</code>) from whichever thread
+      the executor assigns. CPython's GIL makes individual <code>list.append</code> calls safe,
+      but the <em>read-then-append</em> sequence is not atomic: if two calls are in flight
+      concurrently, both snapshot the same history, both generate responses, and both append —
+      causing the second response to be unaware of the first.
+    </p>
+    <pre>
+<span class="diff-add"># main.py — add near conversation_history definition</span>
+<span class="diff-add">_history_lock = threading.Lock()</span>
+
+<span class="diff-ctx"># inside _task():</span>
+<span class="diff-add">with _history_lock:</span>
+<span class="diff-add">    snapshot = list(conversation_history)</span>
+<span class="diff-ctx"># ... call AI with snapshot ...</span>
+<span class="diff-add">with _history_lock:</span>
+<span class="diff-add">    conversation_history.append({"role": "user",      "content": user_message})</span>
+<span class="diff-add">    conversation_history.append({"role": "assistant",  "content": result})</span></pre>
+  </div>
+</div>
+
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 2 — ARCHITECTURE & PERFORMANCE                                  -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>2. Architecture &amp; Performance Improvements <small style="font-size:12px;color:var(--muted);">(Medium Priority)</small></h2>
+<div class="section-tag tag-medium">MEDIUM / DESIGN</div>
+
+<!-- ISSUE A1 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — MEMORY</div>
+    <div>
+      <div class="issue-title">A1 — Unbounded transcript accumulation: O(n) memory growth with no ceiling</div>
+      <div class="issue-loc">src/audio_pipeline.py : 232, 539–540 · src/ai_brain.py : 494–498</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>self._full_transcript: list[str]</code> grows indefinitely. A 4-hour meeting at average
+      speaking pace (~130 wpm) produces ≈31,000 words. The list will hold hundreds of chunk strings;
+      <code>get_full_transcript()</code> joins them on every AI dispatch, constructing a temporary
+      ~200 KB string for each call. Python's GC handles this, but GC pressure grows non-linearly
+      with string count, and join performance degrades. The <code>_truncate_transcript()</code>
+      word-limit of 3,000 is applied only <em>inside</em> <code>AIBrain</code> — the source list
+      is never trimmed.
+    </p>
+    <p>
+      Recommended fix: bound <code>_full_transcript</code> using a
+      <code>collections.deque(maxlen=MAX_CHUNKS)</code> — O(1) rotation with automatic eviction.
+    </p>
+    <pre>
+<span class="diff-remove">self._full_transcript: list[str] = []</span>
+<span class="diff-add">import collections</span>
+<span class="diff-add">_MAX_TRANSCRIPT_CHUNKS = 200          # ~28 min at 7-second buffer intervals</span>
+<span class="diff-add">self._full_transcript: collections.deque[str] = collections.deque(maxlen=_MAX_TRANSCRIPT_CHUNKS)</span>
+<span class="diff-ctx"># get_full_transcript() — no change needed; deque joins identically to list</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE A2 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — DRY VIOLATION</div>
+    <div>
+      <div class="issue-title">A2 — Duplicate AudioBackend enum defined in two separate modules</div>
+      <div class="issue-loc">src/audio_pipeline.py : 61–66 · src/platform_detector.py : 25–30</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>AudioBackend</code> is defined independently in both <code>audio_pipeline.py</code> and
+      <code>platform_detector.py</code>. The platform detector's version additionally contains
+      <code>ALSA_ONLY</code> and <code>UNKNOWN</code> variants not present in the audio pipeline's
+      enum. These two enums are never compared to each other, so no runtime error occurs today —
+      but any future code that passes platform detection's result directly to
+      <code>AudioPipeline</code> will silently fail because they are distinct types.
+      Centralize the enum in a shared <code>src/types.py</code> and import from there.
+    </p>
+  </div>
+</div>
+
+<!-- ISSUE A3 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — RACE CONDITION</div>
+    <div>
+      <div class="issue-title">A3 — Non-atomic bounds file write: ghost_shield.so can read torn data</div>
+      <div class="issue-loc">src/shield_manager.py : 437–439 · src/ui_shell.py : 849–850</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>write_bounds()</code> opens <code>/tmp/.ghost-bounds</code> and writes
+      <code>"{x} {y} {w} {h}"</code> in a single <code>f.write()</code> call. However, open + write
+      is not atomic: the C shield reads this file on every XGetImage call (up to 60 times/second).
+      A read occurring between the <code>open()</code> (which truncates) and the <code>write()</code>
+      will see an empty file, causing the shield to blank the entire screen. On a heavily loaded system,
+      this is reproducible. The POSIX-safe pattern is write-to-temp then <code>os.rename()</code>.
+    </p>
+    <pre>
+<span class="diff-add">import tempfile</span>
+
+<span class="diff-add">@staticmethod</span>
+<span class="diff-add">def write_bounds(x: int, y: int, w: int, h: int) -> None:</span>
+<span class="diff-add">    data = f"{x} {y} {w} {h}"</span>
+<span class="diff-add">    target = Path(SHIELD_BOUNDS_FILE)</span>
+<span class="diff-add">    try:</span>
+<span class="diff-add">        with tempfile.NamedTemporaryFile(</span>
+<span class="diff-add">            mode="w", dir=target.parent, delete=False</span>
+<span class="diff-add">        ) as tmp:</span>
+<span class="diff-add">            tmp.write(data)</span>
+<span class="diff-add">            tmp_path = tmp.name</span>
+<span class="diff-add">        os.replace(tmp_path, target)   # POSIX atomic on same filesystem</span>
+<span class="diff-add">    except OSError as exc:</span>
+<span class="diff-add">        logger.debug("Failed to write shield bounds: %s", exc)</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE A4 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — CONFIG</div>
+    <div>
+      <div class="issue-title">A4 — Config dict is untyped; missing key errors only surface at runtime</div>
+      <div class="issue-loc">src/main.py : 82–83 · src/ai_brain.py : 501–524</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      The entire config is loaded as a raw <code>dict</code>. Accessing
+      <code>config["ai"]["openai"]["api_key"]</code> on a misconfigured YAML raises a bare
+      <code>KeyError</code> deep inside the call stack, providing no user-friendly diagnostics.
+      If a user forgets the <code>gemini</code> block while keeping <code>provider: gemini</code>,
+      the failure happens only on the first AI call, seconds into the session.
+      A <code>pydantic.BaseModel</code> validation at startup would catch all such issues
+      immediately with clear field-level error messages.
+    </p>
+    <pre>
+<span class="diff-add">from pydantic import BaseModel, Field</span>
+
+<span class="diff-add">class ProviderConfig(BaseModel):</span>
+<span class="diff-add">    api_key: str</span>
+<span class="diff-add">    model: str</span>
+
+<span class="diff-add">class AIConfig(BaseModel):</span>
+<span class="diff-add">    provider: str</span>
+<span class="diff-add">    streaming: bool = False</span>
+<span class="diff-add">    openai:  ProviderConfig | None = None</span>
+<span class="diff-add">    gemini:  ProviderConfig | None = None</span>
+<span class="diff-add">    claude:  ProviderConfig | None = None</span>
+
+<span class="diff-add">    @model_validator(mode="after")</span>
+<span class="diff-add">    def active_provider_present(self) -> "AIConfig":</span>
+<span class="diff-add">        if getattr(self, self.provider) is None:</span>
+<span class="diff-add">            raise ValueError(f"Provider '{self.provider}' selected but no config found")</span>
+<span class="diff-add">        return self</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE A5 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — DEAD CODE</div>
+    <div>
+      <div class="issue-title">A5 — Dead iteration block in _get_pipewire_default_sink()</div>
+      <div class="issue-loc">src/audio_pipeline.py : 361–367</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      The <code>wpctl status</code> parsing loop (lines 362–367) iterates over all output lines,
+      checks for <code>"Sinks:"</code>, and then executes <code>pass</code>. The comment
+      acknowledges the intent but the code body is empty. This dead loop runs on every PipeWire
+      backend startup. It creates a false impression that sink-name extraction from <code>wpctl
+      status</code> is implemented, when in fact the code falls through unconditionally to the
+      <code>wpctl inspect @DEFAULT_AUDIO_SINK@</code> call. Remove the dead block entirely.
+    </p>
+    <pre>
+<span class="diff-remove">        for line in result.stdout.splitlines():</span>
+<span class="diff-remove">            if "Sinks:" in line:</span>
+<span class="diff-remove">                # wpctl marks the default with "*"</span>
+<span class="diff-remove">                # The sink line looks like: " *  47. alsa_output.pci-..."</span>
+<span class="diff-remove">                # We need to get the node name; let's parse the ID</span>
+<span class="diff-remove">                pass</span>
+<span class="diff-remove">        # Actually use `wpctl inspect @DEFAULT_AUDIO_SINK@`</span></pre>
+  </div>
+</div>
+
+<!-- ISSUE A6 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — DESIGN</div>
+    <div>
+      <div class="issue-title">A6 — Screen-share monitor: 5 subprocess spawns every 500 ms on the polling thread</div>
+      <div class="issue-loc">src/ui_shell.py : 391, 455–550</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>_ScreenShareMonitor._detect()</code> invokes up to five subprocesses per 0.5-second
+      poll cycle: <code>wmctrl -l</code>, <code>xdotool search</code>, <code>gdbus introspect</code>,
+      <code>pw-dump</code>, and <code>ps -eo args</code>. On a lightly loaded desktop this is
+      manageable, but the <code>pw-dump</code> call in particular serializes the entire PipeWire
+      node graph as JSON on every cycle — at ~2 KB/s of subprocess overhead, this accumulates.
+    </p>
+    <p>
+      The XRecord path (Method F, already implemented via <code>_XGetImageMonitor</code>) is
+      zero-subprocess and event-driven; it is already the first check in the short-circuit chain.
+      For the remaining methods, a tiered poll approach (fast checks every 0.5s, expensive checks
+      every 3s) would reduce load without meaningfully changing detection latency.
+    </p>
+  </div>
+</div>
+
+<!-- ISSUE A7 -->
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-medium">MEDIUM — LOGGING</div>
+    <div>
+      <div class="issue-title">A7 — Silent log corruption and silent transcript truncation</div>
+      <div class="issue-loc">src/logger.py : 112–113 · src/ai_brain.py : 494–498</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      In <code>_maybe_rotate()</code>, a <code>json.JSONDecodeError</code> or
+      <code>FileNotFoundError</code> is caught and silently returned — the user never learns
+      their log file was corrupted and a fresh one was started (line 112).
+    </p>
+    <p>
+      Separately, <code>_truncate_transcript()</code> silently discards all words older than the
+      3,000-word window with no log message. In a 2-hour meeting, early context that the user
+      expects the AI to remember is quietly gone.
+    </p>
+    <pre>
+<span class="diff-ctx"># logger.py — _maybe_rotate()</span>
+<span class="diff-remove">        except (json.JSONDecodeError, FileNotFoundError):</span>
+<span class="diff-remove">            return  # corrupt or missing — start fresh</span>
+<span class="diff-add">        except json.JSONDecodeError:</span>
+<span class="diff-add">            logger.warning("Log file '%s' is corrupt — archiving and starting fresh.", self._log_path)</span>
+<span class="diff-add">            return</span>
+<span class="diff-add">        except FileNotFoundError:</span>
+<span class="diff-add">            return  # expected on first run</span>
+
+<span class="diff-ctx"># ai_brain.py — _truncate_transcript()</span>
+<span class="diff-add">    if len(words) > self._TRANSCRIPT_WORD_LIMIT:</span>
+<span class="diff-add">        logger.info(</span>
+<span class="diff-add">            "Transcript truncated: %d → %d words (oldest context discarded).",</span>
+<span class="diff-add">            len(words), self._TRANSCRIPT_WORD_LIMIT,</span>
+<span class="diff-add">        )</span>
+<span class="diff-add">        return " ".join(words[-self._TRANSCRIPT_WORD_LIMIT:])</span></pre>
+  </div>
+</div>
+
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 3 — MAINTAINABILITY                                             -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>3. Maintainability &amp; Readability <small style="font-size:12px;color:var(--muted);">(Nitpicks &amp; Quality)</small></h2>
+<div class="section-tag tag-low">LOW / STYLE</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M1 — Markdown parser is fragile regex; nested bold and multi-line code blocks silently misbehave</div>
+      <div class="issue-loc">src/ui_shell.py : 156–187</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>_md_to_inline_html()</code> uses hand-rolled regex for bold, code blocks, inline code,
+      and bullet lists. The bold regex <code>r"\*\*(.+?)\*\*"</code> uses non-greedy matching,
+      which fails on bold text containing a literal asterisk (e.g., <code>**foo * bar**</code>)
+      and produces incorrect HTML for nested formatting. The code-block regex runs with
+      <code>re.DOTALL</code> but runs after bold substitution, so backtick content may already
+      contain injected <code>&lt;b&gt;</code> tags. Consider <code>mistune</code> or
+      <code>markdown2</code> (pure Python, no system dependencies) for correctness.
+    </p>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M2 — Hardcoded /tmp paths should use tempfile.gettempdir()</div>
+      <div class="issue-loc">src/shield_manager.py : 38 · src/ui_shell.py : 849 · src/vision_capture.py : 42</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      Three locations embed <code>"/tmp"</code> as a literal string. On Linux this is effectively
+      always correct, but <code>tempfile.gettempdir()</code> respects <code>$TMPDIR</code> (used
+      by some containerized environments and unusual setups) and is the standard idiom. Using it
+      costs nothing and removes an implicit assumption.
+    </p>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M3 — _new_filepath() uses millisecond timestamp without collision guard</div>
+      <div class="issue-loc">src/vision_capture.py : 95–98</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      Two rapid Ctrl+Shift+S keypresses within the same millisecond (easily achieved by key repeat
+      on Linux) generate the same file path. The second <code>maim</code> invocation will overwrite
+      the first screenshot silently. Add a monotonic counter suffix or use <code>uuid.uuid4().hex[:6]</code>.
+    </p>
+    <pre>
+<span class="diff-remove">    ts = int(time.time() * 1000)</span>
+<span class="diff-remove">    return os.path.join(self._save_dir, f"ghost_{ts}.png")</span>
+<span class="diff-add">    ts  = int(time.time() * 1000)</span>
+<span class="diff-add">    seq = getattr(self, "_seq", 0) + 1</span>
+<span class="diff-add">    self._seq = seq</span>
+<span class="diff-add">    return os.path.join(self._save_dir, f"ghost_{ts}_{seq:04d}.png")</span></pre>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M4 — Timestamp formatting inconsistency across modules</div>
+      <div class="issue-loc">src/logger.py : 152 · src/vision_capture.py : 102</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>logger.py</code> uses <code>datetime.datetime.now().isoformat(timespec="seconds")</code>
+      while <code>vision_capture.py</code> uses <code>time.strftime("%Y-%m-%dT%H:%M:%S")</code>.
+      Both produce ISO 8601 strings but through different code paths. Centralize in a
+      <code>src/utils.py</code>: <code>def iso_now() -> str: return datetime.datetime.now().isoformat(timespec="seconds")</code>.
+    </p>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M5 — Legacy _markdown_to_html() method kept as dead alias</div>
+      <div class="issue-loc">src/ui_shell.py : 979–980</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>GhostWindow._markdown_to_html()</code> is a one-line wrapper around the module-level
+      <code>_md_to_inline_html()</code>, marked in a comment as a "Legacy compat" stub. No internal
+      code calls it. Dead aliases complicate future refactoring — remove it or leave a deprecation
+      comment with an explicit removal target version.
+    </p>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-low">NITPICK</div>
+    <div>
+      <div class="issue-title">M6 — ThreadPoolExecutor not used as a context manager; potential thread leak on exception paths</div>
+      <div class="issue-loc">src/main.py : 128, 349</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>executor = ThreadPoolExecutor(max_workers=2)</code> is created at line 128 and shut down
+      manually in <code>_shutdown()</code> at line 349. If any exception between these two points
+      bypasses the shutdown path (e.g., a signal raised before the signal handlers are registered at
+      lines 353–354), the executor and its worker threads will leak for the process lifetime. Using
+      a <code>with</code> statement or wrapping main body in <code>try/finally</code> prevents this.
+    </p>
+  </div>
+</div>
+
+<div class="issue">
+  <div class="issue-header">
+    <div class="severity sev-info">INFO</div>
+    <div>
+      <div class="issue-title">M7 — ShieldStatus.shield_color() returns an RGB tuple; other color methods return hex strings</div>
+      <div class="issue-loc">src/shield_manager.py : 87–92, 99–109</div>
+    </div>
+  </div>
+  <div class="issue-body">
+    <p>
+      <code>shield_color()</code> returns <code>(68, 170, 68)</code> (a tuple), while
+      <code>bypass_color()</code> and <code>auto_hide_color()</code> return CSS hex strings like
+      <code>"#44aa44"</code>. Nothing in the current codebase calls <code>shield_color()</code>
+      (only <code>shield_label()</code> is used in the UI). The inconsistency will surprise the next
+      developer who tries to wire up the color methods uniformly. Normalize to hex strings.
+    </p>
+  </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 4 — EDGE CASES                                                  -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>4. Edge Cases to Consider</h2>
+
+<ul class="edge">
+  <li>
+    <div>
+      <strong>Multi-monitor drag off-screen into negative coordinates.</strong>
+      <code>_write_bounds()</code> calls <code>self.pos()</code> which can return negative x/y on
+      multi-monitor setups where the primary screen is not the leftmost. The C shield receives
+      negative integers; its unsigned arithmetic may wrap to very large coordinates, causing it to
+      blank a garbage region. Guard with <code>x = max(0, p.x())</code> or pass signed values
+      through correctly typed C structs.
+    </div>
+  </li>
+  <li>
+    <div>
+      <strong>PipeWire node graph changes mid-session causing pw-dump JSON parse failure.</strong>
+      <code>_check_pipewire_video_source()</code> calls <code>json.loads(r.stdout)</code> without
+      handling the case where <code>pw-dump</code> returns a partial JSON document (possible if
+      the PipeWire daemon is in the middle of reloading). A <code>json.JSONDecodeError</code> is
+      caught by the outer <code>except Exception: pass</code>, silently returning <code>False</code>
+      — so a screen share that starts exactly when PipeWire is reloading will be missed. Log the
+      decode error at <code>DEBUG</code> level to aid diagnosis.
+    </div>
+  </li>
+  <li>
+    <div>
+      <strong>Whisper API returning empty string for valid audio containing only non-English speech.</strong>
+      <code>_transcribe()</code> returns <code>response.text.strip()</code>. If the audio is valid
+      but contains a language Whisper can't confidently transcribe (e.g., mixed language), it may
+      return an empty string — identical to silence. The caller then skips the AI call. Users
+      speaking in a language other than English in a bilingual meeting will find Ghost silently
+      ignoring them. Passing <code>language=None</code> (Whisper's auto-detect default) helps, but
+      adding a <code>language</code> config option is the correct fix.
+    </div>
+  </li>
+</ul>
+
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 5 — OVERALL SCORES                                              -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>5. Overall Scorecard</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Dimension</th>
+      <th>Score</th>
+      <th>Rationale</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Architecture &amp; System Design</td>
+      <td>
+        <span class="score-bar" style="width:86px;background:#4aae6e;"></span>
+        <strong style="color:#4aae6e;">8.6 / 10</strong>
+      </td>
+      <td>Excellent modular layering; duplicate AudioBackend enum and per-call Gemini client construction are the main structural weaknesses.</td>
+    </tr>
+    <tr>
+      <td>Security (OWASP)</td>
+      <td>
+        <span class="score-bar" style="width:76px;background:#c8b84a;"></span>
+        <strong style="color:#c8b84a;">7.6 / 10</strong>
+      </td>
+      <td>LD_PRELOAD shield design is excellent; shell=True interpolation in is_active() is a real injection surface; HTML pre-escaping is correct.</td>
+    </tr>
+    <tr>
+      <td>Performance &amp; Scalability</td>
+      <td>
+        <span class="score-bar" style="width:74px;background:#c8b84a;"></span>
+        <strong style="color:#c8b84a;">7.4 / 10</strong>
+      </td>
+      <td>PCM sub-sampling and image resizing are smart; Gemini client-per-call and unbounded transcript list are O(n) problems waiting to surface.</td>
+    </tr>
+    <tr>
+      <td>Maintainability &amp; Readability</td>
+      <td>
+        <span class="score-bar" style="width:82px;background:#4aae6e;"></span>
+        <strong style="color:#4aae6e;">8.2 / 10</strong>
+      </td>
+      <td>Excellent docstrings and module-level architecture comments; timestamp inconsistency, dead legacy alias, and regex markdown parser are the remaining rough edges.</td>
+    </tr>
+    <tr>
+      <td>Concurrency &amp; State</td>
+      <td>
+        <span class="score-bar" style="width:62px;background:#d9843a;"></span>
+        <strong style="color:#d9843a;">6.2 / 10</strong>
+      </td>
+      <td>Qt signal/slot threading model is correctly used; asyncio.set_event_loop thread-global race and unprotected conversation_history mutation are genuine concurrency bugs.</td>
+    </tr>
+    <tr>
+      <td>Error Handling &amp; Logging</td>
+      <td>
+        <span class="score-bar" style="width:78px;background:#4aae6e;"></span>
+        <strong style="color:#4aae6e;">7.8 / 10</strong>
+      </td>
+      <td>Consistent retry patterns and explicit error propagation; silent log corruption and silent transcript truncation reduce observability.</td>
+    </tr>
+    <tr>
+      <td>Testability &amp; Coverage</td>
+      <td>
+        <span class="score-bar" style="width:80px;background:#4aae6e;"></span>
+        <strong style="color:#4aae6e;">8.0 / 10</strong>
+      </td>
+      <td>180 tests, good mock isolation, hardware-conditional skips. No E2E pipeline test; Claude streaming path is untested (and broken). Stress tests absent.</td>
+    </tr>
+  </tbody>
+</table>
+
+
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION 6 — ACTIONABLE RECOMMENDATIONS                                  -->
+<!-- ════════════════════════════════════════════════════════════════════════ -->
+<h2>6. Prioritized Actionable Recommendations</h2>
+
+<h3 style="color:var(--red); margin-top:16px;">🔴 Fix before next demo</h3>
+<ol class="recs">
+  <li>Replace <code>with self._client.messages.stream()</code> with <code>async with</code> and <code>async for</code> in <code>ClaudeProvider.generate_stream()</code>. <em>(C1 — runtime crash)</em></li>
+  <li>Replace <code>asyncio.new_event_loop() + set_event_loop()</code> with <code>asyncio.run(coro)</code> in <code>_run_ai()</code>. <em>(C2 — thread-global state race)</em></li>
+  <li>Move <code>genai.Client(…)</code> construction to <code>GeminiProvider.__init__</code>. <em>(C3 — O(n) HTTP client churn)</em></li>
+  <li>Add a test specifically for the Claude streaming path end-to-end to prevent regressions of C1.</li>
+</ol>
+
+<h3 style="color:var(--orange); margin-top:20px;">🟠 Fix within this sprint</h3>
+<ol class="recs">
+  <li>Replace shell=True interpolation in <code>is_active()</code> with a subprocess list + <code>glob.glob()</code>. <em>(C4)</em></li>
+  <li>Guard <code>conversation_history</code> reads and writes with a <code>threading.Lock</code>. <em>(C5)</em></li>
+  <li>Implement atomic bounds file write with <code>os.replace()</code>. <em>(A3)</em></li>
+  <li>Replace <code>list[str]</code> transcript accumulator with <code>collections.deque(maxlen=200)</code>. <em>(A1)</em></li>
+</ol>
+
+<h3 style="color:var(--yellow); margin-top:20px;">🟡 Next release</h3>
+<ol class="recs">
+  <li>Centralize <code>AudioBackend</code> into a shared <code>src/types.py</code> and import from both modules. <em>(A2)</em></li>
+  <li>Add Pydantic config validation at startup for all three AI providers. <em>(A4)</em></li>
+  <li>Add Whisper <code>language</code> config option and log truncation warnings. <em>(A7 + edge case)</em></li>
+  <li>Replace hand-rolled markdown regex with <code>mistune</code> or <code>markdown2</code>. <em>(M1)</em></li>
+  <li>Add an E2E integration test: fake audio PCM → mock Whisper → AIBrain stub → assert UI signal fires.</li>
+</ol>
+
+<p style="color:var(--muted); font-size:12px; margin-top:40px; border-top:1px solid var(--border); padding-top:16px;">
+  Review conducted on full source + test corpus (8 modules, 7 test suites, ~3,900 LOC).
+  All line numbers reference the files as read from the working tree on 2026-05-19.
+  The codebase demonstrates genuine engineering craft — the defects above are fixable and
+  do not undermine the underlying design quality.
+</p>
+
+</body>
+</html>
