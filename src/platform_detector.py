@@ -38,6 +38,39 @@ class DisplayServer(Enum):
     UNKNOWN = "unknown"
 
 
+def current_display_server() -> DisplayServer:
+    """Cheap, dependency-free display-server probe (environment only).
+
+    Reads ``XDG_SESSION_TYPE`` / ``WAYLAND_DISPLAY`` / ``DISPLAY`` without
+    spawning any subprocess, so it is safe to call from hot paths and from
+    modules that must not pull in the full :class:`PlatformDetector` scan.
+
+    Note: under XWayland a process may see ``DISPLAY`` set even though the
+    session is Wayland; we therefore trust ``XDG_SESSION_TYPE`` and
+    ``WAYLAND_DISPLAY`` first.
+    """
+    session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+    if session_type == "wayland":
+        return DisplayServer.WAYLAND
+    if session_type == "x11":
+        return DisplayServer.X11
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return DisplayServer.WAYLAND
+    if os.environ.get("DISPLAY"):
+        return DisplayServer.X11
+    return DisplayServer.UNKNOWN
+
+
+def is_wayland() -> bool:
+    """True when the active session is Wayland (env-only probe)."""
+    return current_display_server() is DisplayServer.WAYLAND
+
+
+def is_x11() -> bool:
+    """True when the active session is X11 (env-only probe)."""
+    return current_display_server() is DisplayServer.X11
+
+
 class GpuType(Enum):
     """GPU classification for stealth strategy selection."""
     INTEGRATED = "integrated"
@@ -193,20 +226,10 @@ class PlatformDetector:
 
     def _detect_display_server(self) -> DisplayServer:
         """Detect X11 vs Wayland via environment variables."""
-        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
-        if session_type == "wayland":
-            return DisplayServer.WAYLAND
-        if session_type == "x11":
-            return DisplayServer.X11
-
-        # Fallback: check for Wayland-specific env vars
-        if os.environ.get("WAYLAND_DISPLAY"):
-            return DisplayServer.WAYLAND
-        if os.environ.get("DISPLAY"):
-            return DisplayServer.X11
-
-        logger.warning("Could not detect display server — assuming unknown.")
-        return DisplayServer.UNKNOWN
+        server = current_display_server()
+        if server is DisplayServer.UNKNOWN:
+            logger.warning("Could not detect display server — assuming unknown.")
+        return server
 
     # ------------------------------------------------------------------
     # Audio backend detection
@@ -281,7 +304,6 @@ class PlatformDetector:
         if result is None:
             return GpuType.UNKNOWN, "", ""
 
-        stdout = result.stdout.lower()
         gpu_lines = [
             line.strip() for line in result.stdout.splitlines()
             if any(tag in line.lower() for tag in ("vga", "3d", "display"))
@@ -327,10 +349,10 @@ class PlatformDetector:
             return "radeon" in line.lower()
 
         has_integrated = any(
-            "intel" in l.lower() or _is_amd_apu(l) for l in gpu_lines
+            "intel" in line.lower() or _is_amd_apu(line) for line in gpu_lines
         )
         has_discrete = any(
-            "nvidia" in l.lower() or _is_amd_discrete(l) for l in gpu_lines
+            "nvidia" in line.lower() or _is_amd_discrete(line) for line in gpu_lines
         )
 
         # Check for hybrid (Optimus / AMD switchable)

@@ -9,7 +9,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from src.platform_detector import (
     AudioBackend,
@@ -69,7 +68,6 @@ class TestOsDetection:
 
         try:
             # Monkey-patch the path
-            original = Path
             with patch.object(Path, "exists", return_value=True):
                 with patch.object(Path, "read_text", return_value=Path(os_release_path).read_text()):
                     detector._detect_os(info)

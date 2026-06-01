@@ -38,7 +38,7 @@ class TestFileInitialisation:
     def test_nested_log_dir_created(self, tmp_path):
         from src.logger import MeetingLogger
         nested = str(tmp_path / "deep" / "nested" / "log.json")
-        ml = MeetingLogger(log_path=nested)
+        MeetingLogger(log_path=nested)
         assert os.path.exists(nested)
 
 

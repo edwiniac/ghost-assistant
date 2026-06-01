@@ -7,19 +7,21 @@ AI thread pool, chat interface, and graceful shutdown.
 import argparse
 import asyncio
 import logging
+import shutil
 import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import yaml
 from PyQt6.QtWidgets import QApplication
-from pynput import keyboard
 
 from src.ai_brain import AIBrain
 from src.audio_pipeline import AudioPipeline
+from src.config import ConfigError, load_config
+from src.hotkeys import HotkeyManager
 from src.logger import MeetingLogger
-from src.platform_detector import get_platform_info
+from src.platform_detector import DisplayServer, get_platform_info
+from src.protection import ProtectionLevel, assess, capability_matrix
 from src.shield_manager import ShieldManager
 from src.ui_shell import GhostWindow
 from src.vision_capture import VisionCapture
@@ -29,17 +31,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
-
-
-def _load_config(path: str = "config.yaml") -> dict:
-    config_path = Path(path)
-    if not config_path.exists():
-        raise FileNotFoundError(
-            f"config.yaml not found at '{config_path.resolve()}'. "
-            "Copy the template and fill in your API keys."
-        )
-    with open(config_path, "r") as f:
-        return yaml.safe_load(f)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -55,6 +46,17 @@ def _parse_args() -> argparse.Namespace:
             "Launch a browser with the ghost_shield.so LD_PRELOAD shield. "
             "'none' disables browser launch. "
             "Overrides shield.launch_browser in config.yaml."
+        ),
+    )
+    parser.add_argument(
+        "--exec",
+        dest="exec_cmd",
+        default=None,
+        nargs=argparse.REMAINDER,
+        help=(
+            "Launch ANY capture-capable app through the shield, e.g. "
+            "`--exec zoom` or `--exec teams-for-linux`. Everything after "
+            "--exec is passed to the program. (X11 only.)"
         ),
     )
     return parser.parse_args()
@@ -77,10 +79,15 @@ def main() -> None:
     args = _parse_args()
 
     # ------------------------------------------------------------------
-    # 1. Config
+    # 1. Config (validated — fails fast with an actionable message)
     # ------------------------------------------------------------------
-    config = _load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"\n[config error] {exc}\n", file=sys.stderr)
+        sys.exit(2)
     ai_cfg = config["ai"]
+    ui_cfg = config["ui"]
 
     # ------------------------------------------------------------------
     # 2. Qt app — must precede any QWidget creation
@@ -121,9 +128,15 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 5. Module initialisation
     # ------------------------------------------------------------------
-    meeting_logger = MeetingLogger()
-    ghost = GhostWindow(shield_manager=shield if shield_available else None)
-    vision = VisionCapture()
+    meeting_logger = MeetingLogger(max_sessions=ui_cfg.get("max_sessions", 10))
+    ghost = GhostWindow(
+        shield_manager=shield if shield_available else None,
+        width=ui_cfg.get("width", 420),
+        height=ui_cfg.get("height", 620),
+        opacity=ui_cfg.get("opacity", 0.93),
+        position=ui_cfg.get("position", "right"),
+    )
+    vision = VisionCapture(display_server=platform.display_server)
     ai_brain = AIBrain(config)
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-worker")
 
@@ -303,28 +316,38 @@ def main() -> None:
     def hotkey_toggle() -> None:
         ghost.toggle_visibility()
 
-    def hotkey_quit() -> None:
-        _shutdown()
+    # Wire the in-window toolbar buttons to the same actions (essential on
+    # Wayland and any desktop where global hotkeys can't register).
+    ghost.screenshot_requested.connect(hotkey_screenshot)
+    ghost.flush_requested.connect(hotkey_force_flush)
 
     # ------------------------------------------------------------------
-    # 10. pynput global hotkeys
+    # 10. Cross-platform global hotkeys (X11 grab; Wayland → guidance)
     # ------------------------------------------------------------------
-    try:
-        hotkey_listener = keyboard.GlobalHotKeys({
-            "<ctrl>+<shift>+s": hotkey_screenshot,
-            "<ctrl>+<shift>+f": hotkey_force_flush,
-            "<ctrl>+<shift>+h": hotkey_toggle,
-            "<ctrl>+<shift>+q": hotkey_quit,
-        })
-        hotkey_listener.daemon = True
-        hotkey_listener.start()
-        logger.info("Hotkeys registered: Ctrl+Shift+{S,F,H,Q}")
-    except Exception as e:
-        logger.warning(f"Could not register hotkeys: {e}. Use the UI instead.")
+    hotkeys = HotkeyManager({
+        "screenshot":  hotkey_screenshot,
+        "force_flush": hotkey_force_flush,
+        "toggle":      hotkey_toggle,
+        "quit":        lambda: _shutdown(),
+    })
+    hotkey_status = hotkeys.start()
+    if not hotkey_status.registered or hotkey_status.backend == "pynput-xwayland":
+        for line in hotkey_status.guidance:
+            logger.warning(line)
 
     # ------------------------------------------------------------------
-    # 11. Launch shielded browser (if configured)
+    # 11. Launch shielded capturers (if configured / requested)
     # ------------------------------------------------------------------
+    if args.exec_cmd:
+        if shield_available:
+            logger.info("Launching shielded command: %s", " ".join(args.exec_cmd))
+            shield.launch_command(args.exec_cmd)
+        else:
+            logger.warning(
+                "--exec requested but ghost_shield.so is unavailable; the app "
+                "would run UNPROTECTED. Build the shield first (setup.sh)."
+            )
+
     browser_choice = args.browser or config.get("shield", {}).get("launch_browser", "none")
     if browser_choice and browser_choice != "none":
         if shield_available:
@@ -343,6 +366,10 @@ def main() -> None:
     def _shutdown(*_args) -> None:
         logger.info("Shutting down Ghost Assistant…")
         try:
+            hotkeys.stop()
+        except Exception:
+            pass
+        try:
             audio.stop()
         except Exception:
             pass
@@ -350,6 +377,7 @@ def main() -> None:
         meeting_logger.log_system("Session ended")
         app.quit()
 
+    ghost.quit_requested.connect(_shutdown)
     signal.signal(signal.SIGINT,  _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
@@ -363,22 +391,54 @@ def main() -> None:
         "Ghost is listening. Ask anything about the meeting, or type 'summarize'."
     )
 
-    # Update shield badge in header
-    if shield_available:
-        shield_status = shield.get_status(auto_hide_state="MONITORING")
-        ghost.set_shield_status(shield_status.shield_active, shield_status.shield_available)
-        ghost.append_system_note(
-            f"🛡️ Shield ready ({shield_status.shield_label()}). "
-            f"Bypass: {shield_status.bypass_label()}. "
-            f"Auto-hide: {shield_status.auto_hide_label() or 'MONITORING'}"
-        )
+    # ------------------------------------------------------------------
+    # 14. Honest protection assessment — the single source of truth for
+    #     "am I actually safe to screen-share right now?"
+    # ------------------------------------------------------------------
+    shield_status = shield.get_status(auto_hide_state="MONITORING")
+    ghost.set_shield_status(shield_status.shield_active, shield_status.shield_available)
+
+    is_x11 = platform.display_server is DisplayServer.X11
+    bypass_active = is_x11 and "ACTIVE" in shield_status.compositor_bypass
+    if platform.display_server is DisplayServer.WAYLAND:
+        # On Wayland, auto-hide depends on the portal/PipeWire session being
+        # observable; require at least one of the tools that exposes it.
+        auto_hide_available = bool(shutil.which("pw-dump") or shutil.which("gdbus"))
     else:
-        ghost.set_shield_status(False, False)
+        auto_hide_available = is_x11  # X11 always has process/window/XRecord signals
+
+    unprotected = shield.find_unprotected_capturers() if shield_available else []
+
+    protection = assess(
+        display_server=platform.display_server,
+        gpu_type=platform.gpu_type,
+        shield_available=shield_available,
+        shield_active=shield_status.shield_active,
+        bypass_active=bypass_active,
+        auto_hide_available=auto_hide_available,
+        unprotected_capturers=unprotected,
+    )
+
+    ghost.set_protection(
+        protection.level.label,
+        protection.level.badge_color,
+        protection.headline,
+    )
+    ghost.append_system_note(f"🛡️ Protection: {protection.level.label} — {protection.headline}")
+    for warn in protection.warnings:
+        logger.warning("PROTECTION: %s", warn)
+        ghost.append_system_note(f"⚠️ {warn}")
+    for rec in protection.recommendations:
+        logger.info("PROTECTION TIP: %s", rec)
+    if protection.level is ProtectionLevel.VISIBLE:
         ghost.append_system_note(
-            "🛡️ Shield unavailable — auto-hide is your primary defense."
+            "⛔ You are currently CAPTURABLE. Do not screen-share until "
+            "protection improves (see warnings above)."
         )
 
-    meeting_logger.log_system("Ghost Assistant started")
+    logger.info("Screen-capture capability matrix:\n%s", capability_matrix())
+
+    meeting_logger.log_system(f"Ghost Assistant started (protection={protection.level.label})")
     logger.info("Ghost Assistant running. Ctrl+Shift+Q to quit.")
 
     sys.exit(app.exec())

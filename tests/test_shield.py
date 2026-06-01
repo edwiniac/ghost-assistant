@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 @pytest.fixture
 def shield_manager():
     """Return a ShieldManager pointed at a temp directory with source."""
-    from src.shield_manager import ShieldManager, SHIELD_SO_FILENAME
+    from src.shield_manager import ShieldManager
 
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -326,8 +326,6 @@ class TestBoundsFile:
 
     def test_write_bounds_creates_file(self):
         from src.shield_manager import ShieldManager
-        with tempfile.NamedTemporaryFile(delete=False) as f:
-            tmp_path = f.name
 
         # We can't easily redirect SHIELD_BOUNDS_FILE, but we can test
         # write_bounds with the actual path.
@@ -359,9 +357,10 @@ class TestEdgeCases:
         """ShieldManager() should auto-detect project root from file location."""
         from src.shield_manager import ShieldManager
         sm = ShieldManager()
-        # The project root at runtime should contain config.yaml
-        cfg = sm._project_root / "config.yaml"
-        assert cfg.exists(), f"Expected config.yaml at {cfg}"
+        # The project root must contain committed project markers. (config.yaml
+        # is git-ignored, so we assert on always-present files instead.)
+        assert (sm._project_root / "requirements.txt").exists()
+        assert (sm._project_root / "src" / "ghost_shield.c").exists()
 
     def test_custom_project_root(self):
         from src.shield_manager import ShieldManager
@@ -374,3 +373,67 @@ class TestEdgeCases:
         from src.shield_manager import BROWSER_FALLBACKS, BROWSER_BINARIES
         for key in BROWSER_FALLBACKS:
             assert key in BROWSER_BINARIES, f"Fallback key '{key}' not in BROWSER_BINARIES"
+
+
+# ============================================================================
+# Generic shielded launch (aggressive stealth: any capture-capable app)
+# ============================================================================
+
+class TestLaunchCommand:
+
+    def test_launch_command_requires_built_shield(self, shield_manager):
+        with pytest.raises(RuntimeError):
+            shield_manager.launch_command(["chromium"])
+
+    def test_launch_command_empty_argv_returns_none(self, built_shield):
+        assert built_shield.launch_command([]) is None
+
+    def test_launch_command_preloads_shield(self, built_shield):
+        """launch_command should Popen with LD_PRELOAD set to the shield .so."""
+        with patch("src.shield_manager.subprocess.Popen") as popen, \
+             patch("src.shield_manager.shutil.which", return_value="/usr/bin/zoom"):
+            popen.return_value = MagicMock(pid=4321)
+            proc = built_shield.launch_command(["zoom", "--flag"])
+            assert proc is not None
+            _, kwargs = popen.call_args
+            assert built_shield.so_path in kwargs["env"]["LD_PRELOAD"]
+            # argv[0] resolved, extra args preserved
+            argv = popen.call_args[0][0]
+            assert argv == ["/usr/bin/zoom", "--flag"]
+
+
+# ============================================================================
+# Unprotected capturer detection
+# ============================================================================
+
+class TestUnprotectedCapturers:
+
+    def test_returns_empty_without_proc(self, shield_manager):
+        with patch("src.shield_manager.Path") as P:
+            P.return_value.is_dir.return_value = False
+            assert shield_manager.find_unprotected_capturers() == []
+
+    def test_detects_unshielded_browser(self, shield_manager, tmp_path):
+        """A chromium process whose maps lack the shield is reported."""
+        proc = tmp_path / "proc"
+        pid = proc / "4242"
+        pid.mkdir(parents=True)
+        (pid / "comm").write_text("chromium\n")
+        (pid / "maps").write_text("7f00 r-xp /usr/lib/libc.so.6\n")
+        # A non-numeric entry should be ignored.
+        (proc / "self").mkdir()
+
+        with patch("src.shield_manager.Path", return_value=proc):
+            result = shield_manager.find_unprotected_capturers()
+        assert "chromium" in result
+
+    def test_ignores_shielded_process(self, shield_manager, tmp_path):
+        proc = tmp_path / "proc"
+        pid = proc / "99"
+        pid.mkdir(parents=True)
+        (pid / "comm").write_text("zoom\n")
+        (pid / "maps").write_text(f"7f00 r-xp {shield_manager.so_path}\n")
+
+        with patch("src.shield_manager.Path", return_value=proc):
+            result = shield_manager.find_unprotected_capturers()
+        assert result == []

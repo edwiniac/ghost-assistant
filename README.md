@@ -1,9 +1,10 @@
 # 🕶️ Ghost Assistant
 
-> **Your invisible AI co-pilot for live meetings.** Listens, transcribes, and delivers real-time insights — never captured by screen share.
+> **Your AI co-pilot for live meetings.** Listens, transcribes, and delivers real-time insights in an overlay that stays out of your screen share — *as strongly as your platform physically allows* (see the honest [protection matrix](#-will-it-actually-be-invisible-read-this) below).
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-180%20passing-brightgreen)](./tests/)
+[![Tests](https://img.shields.io/badge/tests-220%20passing-brightgreen)](./tests/)
+[![Display](https://img.shields.io/badge/display-X11%20%2B%20Wayland-blueviolet)](#-system-requirements)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 ---
@@ -12,18 +13,40 @@
 
 Ghost Assistant sits as a floating overlay on your screen during Google Meet, Zoom, or Teams calls. It captures system audio, transcribes it in real-time via OpenAI Whisper, and feeds the transcript to an AI provider (OpenAI, Claude, or Gemini) that gives you instant co-pilot suggestions. Ask it anything — technical questions, action items, meeting summaries — and it answers directly in the chat overlay.
 
-The overlay is **invisible to screen capture** via a three-layer defense strategy (see below). When screen sharing is detected, the window auto-hides.
+It runs on **both X11 and Wayland**. How well it stays out of a screen share depends on your display server and GPU — read the matrix below; Ghost tells you your exact protection level at startup.
+
+---
+
+## 🔒 Will it actually be invisible? Read this.
+
+There is **no single trick** that hides a window from screen capture on every Linux setup, and anyone who claims otherwise is hand-waving. Here is the honest truth, which Ghost also computes for *your* machine at launch (UI badge + log line: `Protection: INVISIBLE / AUTO-HIDE / VISIBLE`):
+
+| Your setup | Mechanism | Truly invisible? | What you'll see |
+|---|---|:---:|---|
+| **X11 + app launched via shield** (`--browser`/`--exec`) | `ghost_shield.so` blanks the window in the captured pixels | ✅ **Yes** | Flicker-free. Works on **any GPU**. Only protects apps started through the shield. |
+| **X11 + discrete GPU** (NVIDIA/AMD) | `_NET_WM_BYPASS_COMPOSITOR` hardware overlay | ✅ **Yes** | Flicker-free. No app launch needed. This is the "works on laptops with a GPU" case. |
+| **X11 + integrated GPU, no shield** | Auto-hide on detection | ⚠️ **No** | The window leaks ≥1 frame before it hides, **and the hide itself is visible** in the recording. |
+| **Wayland** (any GPU) | Auto-hide via portal/PipeWire session | ⚠️ **No** | The compositor captures *every* window — per-window exclusion is **impossible by design**. Ghost hides pre-emptively the instant a ScreenCast session is detected, but cannot guarantee zero frames. |
+
+**So to be truly invisible:** be on **X11** and either (a) use a machine with a **discrete GPU**, or (b) **launch your meeting app through Ghost's shield** — that path is GPU-independent and flicker-free:
+
+```bash
+python -m src.main --browser chromium      # browser meetings (Meet)
+python -m src.main --exec zoom              # native Zoom / Teams / OBS / any app
+```
+
+On integrated-GPU X11 without the shield, and on **all Wayland**, Ghost falls back to auto-hide. That is genuinely useful but it is *not* invisible — the hide is observable. Ghost will display a **red `VISIBLE` badge and refuse to pretend otherwise**.
 
 ---
 
 ## System Requirements
 
-- **OS:** Linux with X11 (Ubuntu 22.04+, Debian 12+, Linux Mint 22, or compatible)
+- **OS:** Any modern Linux — Ubuntu 22.04+, Debian 12+, Fedora, Arch, openSUSE, Mint, …
 - **Python:** 3.10 or higher
-- **Display:** X11 session (not Wayland)
+- **Display:** **X11 or Wayland** (X11 unlocks the strongest invisibility; see matrix above)
 - **Audio:** PulseAudio, PipeWire, or PulseAudio-on-PipeWire (auto-detected)
-- **Tools:** `ffmpeg`, `pactl` (installed by `setup.sh`)
-- **AI API key:** OpenAI, Anthropic (Claude), or Google Gemini
+- **Tools:** `ffmpeg`, `pactl`; X11 → `maim`; Wayland → `grim`+`slurp`; `pipewire`+`xdg-desktop-portal` for Wayland auto-hide (all installed by `setup.sh`)
+- **AI API key:** OpenAI (required for Whisper transcription), plus optionally Anthropic (Claude) or Google Gemini for chat
 
 ---
 
@@ -100,24 +123,30 @@ Ghost appears as a subtle overlay on the right side of your screen. Start your m
 - Markdown rendering: bold, code blocks, inline code, bullet lists
 - Streaming AI responses with live text animation
 
-### 🛡️ Screen Capture Protection (Three-Layer Defense)
+### 🛡️ Screen Capture Protection
 
-| Layer | Mechanism | How It Works |
-|-------|-----------|--------------|
-| **1** | `ghost_shield.so` (LD_PRELOAD) | Intercepts XGetImage/XShmGetImage at X11 protocol level, blanks Ghost's pixels. **Works on any GPU.** |
-| **2** | `_NET_WM_BYPASS_COMPOSITOR` | Requests compositor place Ghost on hardware overlay plane. Only on discrete GPUs (NVIDIA/AMD). |
-| **3** | Auto-Hide on Screen Share | 5 detection methods: X11 window titles, xdotool, D-Bus portal, PipeWire nodes, process list |
+See the [honest matrix](#-will-it-actually-be-invisible-read-this) above for what each layer guarantees. The layers, by platform:
 
-> **🛡️ Layer 1 (ghost_shield.so) is your strongest defense.** It works on integrated AND discrete GPUs. Launch your browser via `python -m src.main --browser chromium` or configure `shield.launch_browser` in config.yaml.
+| Layer | Platform | Mechanism | Invisible? |
+|-------|----------|-----------|:---:|
+| **1** | X11 | `ghost_shield.so` (LD_PRELOAD) intercepts XGetImage/XShmGetImage and blanks Ghost's pixels — for apps launched through the shield, any GPU | ✅ |
+| **2** | X11 | `_NET_WM_BYPASS_COMPOSITOR` hardware overlay plane — discrete GPUs (NVIDIA/AMD) only | ✅ |
+| **3** | X11 + Wayland | Auto-hide on screen-share detection (XRecord, window titles, xdotool, D-Bus portal, PipeWire nodes, process list — display-aware) | ⚠️ best-effort |
 
-### ⌨️ Global Hotkeys
+> **For guaranteed invisibility on any GPU, route the capturing app through the shield:** `python -m src.main --browser chromium` (or `--exec zoom`), or set `shield.launch_browser` in config.yaml. On Wayland, no layer can truly exclude the window — Ghost uses pre-emptive auto-hide and reports a `VISIBLE`/`AUTO-HIDE` badge so you always know your real status.
 
-| Hotkey | Action |
-|--------|--------|
-| `Ctrl+Shift+S` | Take screenshot + AI analysis |
-| `Ctrl+Shift+F` | Force-flush audio buffer |
-| `Ctrl+Shift+H` | Toggle Ghost visibility |
-| `Ctrl+Shift+Q` | Quit Ghost |
+### ⌨️ Hotkeys & toolbar buttons
+
+Every action has both a global hotkey (X11) and an in-window button (works everywhere, including Wayland):
+
+| Hotkey | Button | Action |
+|--------|--------|--------|
+| `Ctrl+Shift+S` | 📷 Shot | Take region screenshot + AI analysis |
+| `Ctrl+Shift+F` | ⚡ Flush | Force-flush audio buffer |
+| `Ctrl+Shift+H` | 👁 Hide | Toggle Ghost visibility |
+| `Ctrl+Shift+Q` | ✕ Quit | Quit Ghost |
+
+> **Wayland:** global hotkeys are blocked by the compositor's security model. Use the toolbar buttons, or bind these actions as compositor-level custom shortcuts (GNOME/KDE Settings → Keyboard; Sway/Hyprland config). Ghost prints per-desktop guidance at startup.
 
 ### 🪵 Session Logging
 - JSON structured logs in `logs/meeting_log.json`
@@ -199,9 +228,15 @@ Launch Ghost from the project root directory, or avoid changing `cd` after sourc
 
 ### Screen sharing captures Ghost
 
-1. **Enable Chrome flag:** Go to `chrome://flags`, search for `#enable-webrtc-pipewire-capturer`, set to **Enabled**, restart Chrome. This routes Meet's capture through PipeWire where Ghost's auto-hide can detect it.
-2. **Manual hide:** Press `Ctrl+Shift+H` to hide Ghost before sharing your screen.
-3. **GPU check:** On discrete GPUs, `_NET_WM_BYPASS_COMPOSITOR` may make Ghost invisible to capture. The STEALTH badge turns green when active.
+First, **check Ghost's protection badge / startup log** — it tells you whether you're `INVISIBLE`, `AUTO-HIDE`, or `VISIBLE` and why. Then, by platform:
+
+**X11, integrated GPU (the common "no GPU" case):**
+1. **Use the shield** — the only way to be truly invisible here. Launch your meeting app through Ghost: `python -m src.main --browser chromium` or `--exec zoom`. This blanks Ghost's pixels in that app's captures, flicker-free, regardless of GPU.
+2. If you can't relaunch the app, auto-hide is the fallback — but the hide is visible in the recording. There is no software way around that without the shield or a discrete-GPU overlay.
+
+**X11, discrete GPU:** `_NET_WM_BYPASS_COMPOSITOR` should make Ghost invisible automatically — the STEALTH badge turns green when active.
+
+**Wayland:** per-window exclusion is impossible; Ghost relies on detecting the portal/PipeWire ScreenCast session and hiding pre-emptively. Make sure `pipewire` and `xdg-desktop-portal` are installed. For browser meetings, enabling `chrome://flags/#enable-webrtc-pipewire-capturer` makes detection fire immediately. If you need guaranteed invisibility, use an X11 session instead.
 
 ### PipeWire / pw-dump not found
 
@@ -219,10 +254,12 @@ Edit `ui.width`, `ui.height`, and `ui.opacity` in `config.yaml`.
 
 ## Security Note
 
-**Screen capture protection is best-effort.** The three-layer defense provides strong protection but no software-based method can guarantee 100% invisibility against all capture mechanisms (e.g., external HDMI capture cards, some Wayland compositors, or virtualization).
+**Screen-capture protection is platform-dependent and, outside the two ✅ cases in the [matrix](#-will-it-actually-be-invisible-read-this), best-effort.** No software method guarantees 100% invisibility against *all* capture mechanisms — external HDMI capture cards, kernel-level recorders, photographing the screen, and some virtualization setups defeat any in-OS approach.
 
-- Always test Ghost in your specific meeting tool before relying on it in sensitive meetings.
-- Use `Ctrl+Shift+H` to manually hide Ghost when in doubt.
+- **Know your status:** Ghost computes and displays your real protection level (`INVISIBLE`/`AUTO-HIDE`/`VISIBLE`) at startup. Don't assume — read it.
+- **For sensitive meetings, get into a ✅ configuration:** X11 with a discrete GPU, or launch the capturing app through the shield (`--browser`/`--exec`).
+- **Auto-hide is observable:** when Ghost hides on detection, that hide is itself visible in the recording, and a frame or two may leak first. Treat it as a convenience, not a guarantee.
+- Always test Ghost in your specific meeting tool before relying on it.
 - Ghost never records audio to disk — transcription happens in-memory and via API.
 
 ---
@@ -246,22 +283,28 @@ QT_QPA_PLATFORM=xcb python -m pytest tests/ -v
 ```
 ghost-assistant/
 ├── src/
-│   ├── main.py              # Orchestrator + Qt event loop
+│   ├── main.py               # Orchestrator + Qt event loop
+│   ├── config.py             # config.yaml load + validation (actionable errors)
 │   ├── ai_brain.py           # Multi-provider AI with streaming
 │   ├── audio_pipeline.py     # PulseAudio/PipeWire → ffmpeg → Whisper
-│   ├── ui_shell.py           # Stealth Qt overlay window
+│   ├── ui_shell.py           # Stealth Qt overlay; toolbar; auto-hide monitor
 │   ├── logger.py             # Structured JSON logging + rotation
-│   ├── vision_capture.py     # Screenshot capture + resize
-│   ├── platform_detector.py  # Auto-detect OS/GPU/Audio server
-│   ├── shield_manager.py     # ghost_shield.so LD_PRELOAD manager
+│   ├── vision_capture.py     # Display-aware screenshot capture + resize
+│   ├── platform_detector.py  # Auto-detect OS/GPU/Audio/display server
+│   ├── protection.py         # Honest protection-level assessment (pure logic)
+│   ├── hotkeys.py            # Cross-platform hotkeys (X11 grab / Wayland guidance)
+│   ├── shield_manager.py     # ghost_shield.so build/launch + capturer scan
 │   └── ghost_shield.c        # LD_PRELOAD XGetImage shield (C)
 ├── tests/
 │   ├── test_ai.py
 │   ├── test_audio.py
+│   ├── test_config.py        # Config validation tests
 │   ├── test_logger.py
 │   ├── test_ui.py
 │   ├── test_vision.py
 │   ├── test_platform.py      # Platform detection tests
+│   ├── test_protection.py    # Protection assessment tests
+│   ├── test_hotkeys.py       # Hotkey manager tests
 │   └── test_shield.py        # Shield manager tests
 ├── context/
 │   └── meeting_context.md    # Pre-loaded meeting context

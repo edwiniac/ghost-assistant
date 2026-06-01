@@ -6,9 +6,7 @@ Run with: python -m pytest tests/test_ai.py -v
 """
 
 import asyncio
-import os
-import tempfile
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -263,7 +261,7 @@ class TestErrorHandling:
 class TestSystemPrompt:
 
     def test_system_prompt_in_messages(self, config):
-        from src.ai_brain import AIBrain, SYSTEM_PROMPT
+        from src.ai_brain import AIBrain
 
         captured_messages = []
 
