@@ -10,6 +10,7 @@ import logging
 import shutil
 import signal
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -318,8 +319,18 @@ def main() -> None:
 
     # Wire the in-window toolbar buttons to the same actions (essential on
     # Wayland and any desktop where global hotkeys can't register).
-    ghost.screenshot_requested.connect(hotkey_screenshot)
-    ghost.flush_requested.connect(hotkey_force_flush)
+    #
+    # Button clicks arrive on the Qt main thread, but hotkey_screenshot and
+    # hotkey_force_flush do BLOCKING work (interactive region selection,
+    # synchronous Whisper flush). Running them inline would freeze the event
+    # loop — and a frozen overlay can't repaint or hide. The pynput path is
+    # safe because pynput invokes callbacks on its own daemon thread; we give
+    # the toolbar path the same off-main-thread guarantee.
+    def _run_off_main(fn) -> None:
+        threading.Thread(target=fn, daemon=True, name="ghost-ui-action").start()
+
+    ghost.screenshot_requested.connect(lambda: _run_off_main(hotkey_screenshot))
+    ghost.flush_requested.connect(lambda: _run_off_main(hotkey_force_flush))
 
     # ------------------------------------------------------------------
     # 10. Cross-platform global hotkeys (X11 grab; Wayland → guidance)

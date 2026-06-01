@@ -143,20 +143,25 @@ def _validate(cfg: dict) -> None:
             f"audio.backend must be one of {VALID_AUDIO_BACKENDS}, "
             f"got {audio.get('backend')!r}."
         )
+    # bool is a subclass of int — reject it explicitly so `true`/`false` don't
+    # sneak through the numeric checks below.
     buf = audio.get("buffer_seconds")
-    if not isinstance(buf, int) or not (1 <= buf <= 60):
+    if isinstance(buf, bool) or not isinstance(buf, int) or not (1 <= buf <= 60):
         raise ConfigError(
             f"audio.buffer_seconds must be an integer in 1..60, got {buf!r}."
         )
 
     ui = cfg["ui"]
     opacity = ui.get("opacity")
-    if not isinstance(opacity, (int, float)) or not (0.1 <= opacity <= 1.0):
+    if (isinstance(opacity, bool)
+            or not isinstance(opacity, (int, float))
+            or not (0.1 <= opacity <= 1.0)):
         raise ConfigError(
             f"ui.opacity must be a number in 0.1..1.0, got {opacity!r}."
         )
     for dim in ("width", "height"):
-        if not isinstance(ui.get(dim), int) or ui[dim] <= 0:
+        val = ui.get(dim)
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
             raise ConfigError(f"ui.{dim} must be a positive integer.")
     if ui.get("position") not in VALID_POSITIONS:
         raise ConfigError(

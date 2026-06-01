@@ -90,6 +90,17 @@ class TestValidation:
         with pytest.raises(ConfigError, match="buffer_seconds"):
             load_config(_write(tmp_path, body))
 
+    def test_buffer_seconds_rejects_bool(self, tmp_path):
+        # bool is an int subclass — `true` must not be accepted as 1.
+        body = _VALID.replace("buffer_seconds: 7", "buffer_seconds: true")
+        with pytest.raises(ConfigError, match="buffer_seconds"):
+            load_config(_write(tmp_path, body))
+
+    def test_width_rejects_bool(self, tmp_path):
+        body = _VALID.replace("width: 420", "width: true")
+        with pytest.raises(ConfigError, match="width"):
+            load_config(_write(tmp_path, body))
+
     def test_opacity_range(self, tmp_path):
         body = _VALID.replace("opacity: 0.9", "opacity: 5.0")
         with pytest.raises(ConfigError, match="opacity"):
