@@ -9,7 +9,6 @@ import datetime
 import fcntl
 import json
 import logging
-import os
 import shutil
 from pathlib import Path
 from typing import Any, Optional

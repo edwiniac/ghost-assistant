@@ -12,10 +12,47 @@
 | 7 | Platform Detection | ✅ | 33/33 | OS/GPU/audio/tool detection |
 | 8 | Shield Manager | ✅ | 30/30 | ghost_shield.so + browser launch |
 | 9 | Production Hardening | ✅ | 18/18 | Streaming AI, UX, log rotation |
+| 10 | Cross-platform (X11+Wayland) | ✅ | +40 | Wayland capture/detect, config validation, protection assessment, hotkey abstraction |
 
-**Total: 180 passed, 0 failed**
+**Total: 220 passed, 0 failed**
 
 **Legend:** ✅ Complete | ❌ Failed | 🔄 In Progress
+
+---
+
+## Cross-Platform & Production Quality (2026-06-01)
+
+Goal: run on **all Linux devices** (X11 **and** Wayland) and be honest about
+screen-share invisibility, which is platform-dependent.
+
+### Wayland support
+- `vision_capture.py` — display-aware tool selection (X11: maim/scrot/import;
+  Wayland: grim+slurp / spectacle / gnome-screenshot).
+- `ui_shell.py` screen-share monitor — skips X11-only signals (XRecord/wmctrl/
+  xdotool) on Wayland and uses the portal/PipeWire ScreenCast session as the
+  authoritative, pre-emptive hide trigger. Poll 0.5s→0.3s, XRecord threshold
+  5→2 (hide sooner = less leak).
+- `hotkeys.py` — `HotkeyManager`: pynput global grab on X11; on Wayland reports
+  degraded status + per-DE setup guidance. Every hotkey also has a toolbar
+  button (`ui_shell`) so the app is fully usable without global hotkeys.
+- `platform_detector.py` — cheap env-only `current_display_server()/is_wayland()/is_x11()`.
+
+### Honest protection model
+- `protection.py` — pure-logic `assess()` → `INVISIBLE / AUTO-HIDE / VISIBLE`
+  with warnings + recommendations and a static `capability_matrix()`.
+- `main.py` surfaces it: UI protection badge, startup log, loud warnings, and a
+  "you are CAPTURABLE" note when VISIBLE.
+- `shield_manager.py` — `launch_command()` (shield ANY app via `--exec`) and
+  `find_unprotected_capturers()` (scan /proc for unshielded browsers/Zoom/OBS).
+
+### Production quality
+- `config.py` — schema validation with actionable errors; fails fast.
+- Multi-distro `setup.sh` (apt/dnf/pacman/zypper) installing both X11 + Wayland
+  tool sets; idempotent; `--no-system` flag.
+- Added `LICENSE` (MIT, referenced by README), CI runs on `claude/**` branches,
+  fixed all ruff E/F/W lint, fixed a fragile `test_project_root_default`.
+- New tests: `test_config.py`, `test_protection.py`, `test_hotkeys.py` +
+  shield launch/capturer tests.
 
 ---
 

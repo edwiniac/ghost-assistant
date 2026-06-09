@@ -62,6 +62,8 @@ from typing import Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.shield_manager import ShieldManager
 
+from src.platform_detector import DisplayServer, current_display_server
+
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot, QPoint
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
@@ -205,7 +207,10 @@ class _XGetImageMonitor:
 
     _GET_IMAGE_OPCODE = 73
     _CALL_WINDOW      = 1.0    # seconds — sliding window for rate counting
-    _THRESHOLD        = 5      # calls/window to declare capture active
+    # Aggressive stealth: fire on the SECOND large root-window GetImage within
+    # the window.  A single call can be a one-off (e.g. a thumbnailer); two in
+    # quick succession is a capture stream.  Lower = hide sooner = less leak.
+    _THRESHOLD        = 2      # calls/window to declare capture active
     _IDLE_TIMEOUT     = 2.0    # seconds without calls → capture cleared
     _MIN_DIMENSION    = 200    # pixels — ignore thumbnail/cursor GetImage calls
 
@@ -388,7 +393,7 @@ class _ScreenShareMonitor(QThread):
 
     sharing_changed = pyqtSignal(bool)   # True = sharing started, False = stopped
 
-    _POLL_INTERVAL = 0.5   # seconds (reduced from 1.5 for faster reaction)
+    _POLL_INTERVAL = 0.3   # seconds — tighter loop hides the window sooner
 
     # Keywords matched against X11 window titles (case-insensitive).
     # Covers Chrome/Chromium sharing indicators, the desktop capture picker
@@ -422,9 +427,14 @@ class _ScreenShareMonitor(QThread):
         self._active    = False
         self._running   = True
         self._xgetimage = _XGetImageMonitor()
+        self._display_server = current_display_server()
 
     def run(self) -> None:
-        self._xgetimage.start()   # launches its own daemon thread
+        # The XRecord GetImage interceptor only makes sense on X11; on Wayland
+        # the compositor performs capture out-of-process and we rely on the
+        # portal/PipeWire ScreenCast session instead.
+        if self._display_server is not DisplayServer.WAYLAND:
+            self._xgetimage.start()   # launches its own daemon thread
         while self._running:
             try:
                 now_sharing = self._detect()
@@ -443,6 +453,17 @@ class _ScreenShareMonitor(QThread):
     # ------------------------------------------------------------------
 
     def _detect(self) -> bool:
+        if self._display_server is DisplayServer.WAYLAND:
+            # X11 signals (XRecord, wmctrl, xdotool) are unavailable or
+            # meaningless on Wayland.  The portal session and PipeWire node
+            # are the authoritative, pre-emptive signals here — they appear
+            # the moment a ScreenCast session is granted, often before the
+            # first frame streams.
+            return (
+                self._check_portal_sessions()           # B
+                or self._check_pipewire_video_source()  # C
+                or self._check_screen_capture_processes()  # E
+            )
         return (
             self._xgetimage.capturing               # F: XRecord (O(1), no subprocess)
             or self._check_x11_windows()            # A
@@ -587,18 +608,33 @@ class GhostWindow(QMainWindow):
     _context_sig     = pyqtSignal(str)
     _toggle_sig      = pyqtSignal()
     _clear_sig       = pyqtSignal()
+    _protection_sig  = pyqtSignal(str, str, str)
 
     # Public signals
-    chat_submitted     = pyqtSignal(str)
-    clear_requested    = pyqtSignal()
-    visibility_toggled = pyqtSignal(bool)
+    chat_submitted      = pyqtSignal(str)
+    clear_requested     = pyqtSignal()
+    visibility_toggled  = pyqtSignal(bool)
+    screenshot_requested = pyqtSignal()   # toolbar 📷 button
+    flush_requested      = pyqtSignal()   # toolbar ⚡ button
+    quit_requested       = pyqtSignal()   # toolbar ✕ button
 
-    def __init__(self, shield_manager: Optional['ShieldManager'] = None):
+    def __init__(
+        self,
+        shield_manager: Optional['ShieldManager'] = None,
+        width: int = 420,
+        height: int = 620,
+        opacity: float = 0.93,
+        position: str = "right",
+    ):
         super().__init__()
         self._drag_pos: Optional[QPoint] = None
         self._hidden_by_sharing = False   # track auto-hide state
         self._user_hidden = False         # track manual-hide state
         self._shield_manager = shield_manager
+        self._cfg_width = width
+        self._cfg_height = height
+        self._cfg_opacity = opacity
+        self._cfg_position = position
         self._setup_window()
         self._build_ui()
         self._connect_signals()
@@ -643,6 +679,16 @@ class GhostWindow(QMainWindow):
                 "color:#444444; background:#0a0a15; border-radius:3px;"
             )
 
+    def set_protection(self, label: str, color: str, tooltip: str = "") -> None:
+        """Update the overall protection badge (thread-safe via signal).
+
+        Args:
+            label:   Short level label, e.g. "INVISIBLE" / "AUTO-HIDE" / "VISIBLE".
+            color:   Hex colour for the badge text.
+            tooltip: Optional detailed explanation shown on hover.
+        """
+        self._protection_sig.emit(label, color, tooltip)
+
     def toggle_visibility(self) -> None:
         self._toggle_sig.emit()
 
@@ -664,8 +710,8 @@ class GhostWindow(QMainWindow):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setWindowOpacity(0.93)
-        self.resize(420, 620)
+        self.setWindowOpacity(self._cfg_opacity)
+        self.resize(self._cfg_width, self._cfg_height)
         self.setWindowTitle("Ghost")
 
     def _build_ui(self) -> None:
@@ -728,6 +774,21 @@ class GhostWindow(QMainWindow):
             "Will reappear when sharing stops."
         )
 
+        # Protection badge: overall effective protection level (the honest
+        # one-glance answer to "am I safe to screen-share right now?").
+        self._protection_badge = QLabel("?")
+        self._protection_badge.setObjectName("badge")
+        self._protection_badge.setStyleSheet(
+            "color:#555577; background:#111122; border-radius:3px;"
+        )
+        self._protection_badge.setToolTip(
+            "Effective screen-capture protection:\n"
+            "  INVISIBLE (green) = flicker-free exclusion is active.\n"
+            "  AUTO-HIDE (amber) = hides on detection, but the hide is\n"
+            "    observable and a frame may leak (no shield / Wayland).\n"
+            "  VISIBLE (red) = no effective protection — do not share."
+        )
+
         clear_btn = QPushButton("Clear")
         clear_btn.setFixedWidth(44)
         clear_btn.clicked.connect(self._on_clear_clicked)
@@ -735,6 +796,7 @@ class GhostWindow(QMainWindow):
         header.addWidget(title)
         header.addWidget(self._context_label)
         header.addStretch()
+        header.addWidget(self._protection_badge)
         header.addWidget(self._shield_badge)
         header.addWidget(self._stealth_badge)
         header.addWidget(self._share_badge)
@@ -762,6 +824,27 @@ class GhostWindow(QMainWindow):
         input_row.addWidget(send_btn)
         root.addLayout(input_row)
 
+        # Control row — every global hotkey has a clickable equivalent here so
+        # the app is fully usable on Wayland (where global grabs are blocked)
+        # or any desktop where pynput cannot register hotkeys.
+        controls = QHBoxLayout()
+        controls.setSpacing(4)
+        shot_btn = QPushButton("📷 Shot")
+        shot_btn.setToolTip("Region screenshot → AI  (Ctrl+Shift+S)")
+        shot_btn.clicked.connect(self.screenshot_requested.emit)
+        flush_btn = QPushButton("⚡ Flush")
+        flush_btn.setToolTip("Force-flush audio buffer  (Ctrl+Shift+F)")
+        flush_btn.clicked.connect(self.flush_requested.emit)
+        hide_btn = QPushButton("👁 Hide")
+        hide_btn.setToolTip("Toggle visibility  (Ctrl+Shift+H)")
+        hide_btn.clicked.connect(self.toggle_visibility)
+        quit_btn = QPushButton("✕ Quit")
+        quit_btn.setToolTip("Quit Ghost  (Ctrl+Shift+Q)")
+        quit_btn.clicked.connect(self.quit_requested.emit)
+        for b in (shot_btn, flush_btn, hide_btn, quit_btn):
+            controls.addWidget(b)
+        root.addLayout(controls)
+
         # Status bar
         self._status_label = QLabel("Ready")
         self._status_label.setObjectName("status")
@@ -775,10 +858,14 @@ class GhostWindow(QMainWindow):
         self._context_sig.connect(self._do_set_context)
         self._toggle_sig.connect(self._do_toggle)
         self._clear_sig.connect(self._do_clear)
+        self._protection_sig.connect(self._do_set_protection)
 
     def _position_on_right(self) -> None:
         screen = QApplication.primaryScreen().availableGeometry()
-        x = screen.width() - self.width() - 10
+        if self._cfg_position == "left":
+            x = screen.x() + 10
+        else:
+            x = screen.width() - self.width() - 10
         y = (screen.height() - self.height()) // 2
         self.move(x, y)
 
@@ -920,6 +1007,15 @@ class GhostWindow(QMainWindow):
     @pyqtSlot(str)
     def _do_set_context(self, text: str) -> None:
         self._context_label.setText(text)
+
+    @pyqtSlot(str, str, str)
+    def _do_set_protection(self, label: str, color: str, tooltip: str) -> None:
+        self._protection_badge.setText(label)
+        self._protection_badge.setStyleSheet(
+            f"color:{color}; background:#111122; border-radius:3px;"
+        )
+        if tooltip:
+            self._protection_badge.setToolTip(tooltip)
 
     @pyqtSlot()
     def _do_toggle(self) -> None:

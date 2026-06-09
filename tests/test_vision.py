@@ -7,7 +7,6 @@ Run with: python -m pytest tests/test_vision.py -v
 import base64
 import os
 import subprocess
-import tempfile
 
 import pytest
 from PIL import Image
@@ -147,7 +146,7 @@ class TestResizeLogic:
         from src.vision_capture import VisionCapture
 
         new_dir = str(tmp_path / "ghost_shots" / "nested")
-        vc = VisionCapture(save_dir=new_dir)
+        VisionCapture(save_dir=new_dir)
         assert os.path.isdir(new_dir)
 
     def test_no_tool_returns_failure(self, tmp_path):

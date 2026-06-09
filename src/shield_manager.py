@@ -24,7 +24,7 @@ import logging
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -51,6 +51,17 @@ BROWSER_FALLBACKS: dict[str, list[str]] = {
     "google-chrome": ["google-chrome-stable"],
     "brave":         ["brave"],
 }
+
+# Process-name fragments for apps capable of capturing/sharing the X11 screen.
+# Used by :meth:`ShieldManager.find_unprotected_capturers` to warn the user
+# when such an app is running WITHOUT the shield preloaded.  All are
+# Chromium/Electron- or Xlib-based and therefore honour the LD_PRELOAD shield
+# when launched through it.
+CAPTURE_CAPABLE_PROCESSES: tuple[str, ...] = (
+    "chrome", "chromium", "brave", "firefox", "msedge",
+    "zoom", "teams", "slack", "discord", "webex",
+    "obs", "vlc", "skypeforlinux",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +333,90 @@ class ShieldManager:
         so = str(self._so_path)
         env["LD_PRELOAD"] = f"{so}:{existing}" if existing else so
         return env
+
+    def launch_command(self, argv: list[str]) -> Optional[subprocess.Popen]:
+        """Launch an arbitrary command with the shield preloaded.
+
+        This is the aggressive-stealth entry point: it lets the user route
+        *any* capture-capable application (Zoom, Teams, OBS, a browser, …)
+        through ``ghost_shield.so`` so the Ghost window is blanked from its
+        captures.
+
+        Args:
+            argv: Program and arguments. ``argv[0]`` is resolved via $PATH if
+                it is a bare name.
+
+        Returns:
+            The detached :class:`~subprocess.Popen`, or ``None`` on failure.
+
+        Raises:
+            RuntimeError: If ghost_shield.so is not built.
+        """
+        if not argv:
+            logger.error("launch_command called with empty argv.")
+            return None
+        if not self.is_built():
+            raise RuntimeError(
+                f"ghost_shield.so not found at {self._so_path}. "
+                "Call ShieldManager.ensure_built() first."
+            )
+        binary = shutil.which(argv[0]) or argv[0]
+        cmd = [binary, *argv[1:]]
+        env = self.get_launch_env()
+        try:
+            logger.info("Launching shielded command: %s", " ".join(cmd))
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            logger.info("Shielded process PID %d started.", proc.pid)
+            return proc
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("Cannot launch shielded command '%s': %s", argv[0], exc)
+            return None
+
+    def find_unprotected_capturers(self) -> list[str]:
+        """Return names of capture-capable apps running WITHOUT the shield.
+
+        Scans ``/proc`` for processes whose command matches
+        :data:`CAPTURE_CAPABLE_PROCESSES` and checks whether the shield .so is
+        mapped into each.  Any that are running but unshielded can still see
+        the Ghost window on X11, so the orchestrator surfaces them as a
+        warning.
+
+        Returns a sorted, de-duplicated list of process names.  Best-effort:
+        returns ``[]`` if ``/proc`` is unavailable (non-Linux) or on error.
+        """
+        so = str(self._so_path)
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return []
+
+        unprotected: set[str] = set()
+        for pid_dir in proc_root.iterdir():
+            if not pid_dir.name.isdigit():
+                continue
+            try:
+                comm = (pid_dir / "comm").read_text().strip().lower()
+            except (OSError, ValueError):
+                continue
+            match = next(
+                (kw for kw in CAPTURE_CAPABLE_PROCESSES if kw in comm), None
+            )
+            if not match:
+                continue
+            try:
+                maps = (pid_dir / "maps").read_text()
+            except (OSError, ValueError):
+                # Can't read maps (permissions / race) — assume unshielded.
+                unprotected.add(comm)
+                continue
+            if so not in maps:
+                unprotected.add(comm)
+        return sorted(unprotected)
 
     def launch_browser(self, browser: str) -> Optional[subprocess.Popen]:
         """Launch *browser* with the shield preloaded in a detached process.

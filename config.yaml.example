@@ -9,6 +9,8 @@ ai:
   # Streaming responses (OpenAI + Claude only; Gemini non-streaming)
   streaming: false
 
+  # NOTE: the OpenAI key is ALWAYS required — it powers Whisper transcription
+  # even when the chat provider above is "gemini" or "claude".
   openai:
     api_key: "sk-your-openai-key"
     model: "gpt-4o"
@@ -37,6 +39,9 @@ ui:
   max_sessions: 10
 
 shield:
-  # Browser to launch with screen-capture shield (LD_PRELOAD)
+  # Browser to launch with the screen-capture shield (LD_PRELOAD, X11 only).
+  # Launching your meeting app through the shield is the ONLY way to be
+  # flicker-free invisible on an integrated-GPU X11 system. For non-browser
+  # apps (Zoom/Teams/OBS), use the CLI instead:  python -m src.main --exec zoom
   # Options: "chromium", "google-chrome", "firefox", "brave", "none"
   launch_browser: "none"

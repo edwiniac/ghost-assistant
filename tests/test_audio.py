@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.audio_pipeline import (
-    BYTES_PER_SEC,
     MIN_PCM_BYTES,
     SAMPLE_RATE,
     SAMPWIDTH,
