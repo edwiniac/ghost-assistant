@@ -7,9 +7,21 @@ logs/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 /tmp/ghost_screenshots/
 .env
 .env.*
+
+# Coverage + build/packaging artifacts
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+build/
+dist/
+.eggs/
 
 # Build artifacts we intentionally track for out-of-box use:
 # ghost_shield.so is committed so users don't need gcc
