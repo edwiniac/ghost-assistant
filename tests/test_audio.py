@@ -5,6 +5,7 @@ Run with: python -m pytest tests/test_audio.py -v
 """
 
 import io
+import shutil
 import struct
 import subprocess
 import time
@@ -14,7 +15,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.audio_pipeline import (
-    BYTES_PER_SEC,
     MIN_PCM_BYTES,
     SAMPLE_RATE,
     SAMPWIDTH,
@@ -22,16 +22,18 @@ from src.audio_pipeline import (
     _make_wav,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _has_active_sink() -> bool:
     try:
         result = subprocess.run(
             ["pactl", "get-default-sink"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         return bool(result.stdout.strip())
     except Exception:
@@ -53,8 +55,8 @@ def _make_audio_pcm(duration_seconds: float = 1.1, amplitude: int = 8000) -> byt
 # Unit: _make_wav
 # ---------------------------------------------------------------------------
 
-class TestMakeWav:
 
+class TestMakeWav:
     def test_returns_riff_wav_header(self):
         wav = _make_wav(_make_audio_pcm(0.1))
         assert wav[:4] == b"RIFF"
@@ -85,8 +87,8 @@ class TestMakeWav:
 # Unit: _is_silence
 # ---------------------------------------------------------------------------
 
-class TestIsSilence:
 
+class TestIsSilence:
     def test_all_zeros_is_silence(self):
         assert _is_silence(b"\x00" * MIN_PCM_BYTES * 2) is True
 
@@ -105,12 +107,15 @@ class TestIsSilence:
 # Integration: pactl
 # ---------------------------------------------------------------------------
 
-class TestPactlSinkDiscovery:
 
+class TestPactlSinkDiscovery:
+    @pytest.mark.skipif(shutil.which("pactl") is None, reason="pactl not installed")
     def test_pactl_command_runs(self):
         result = subprocess.run(
             ["pactl", "get-default-sink"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         assert isinstance(result.returncode, int)
 
@@ -119,11 +124,12 @@ class TestPactlSinkDiscovery:
 # AudioPipeline lifecycle
 # ---------------------------------------------------------------------------
 
-class TestAudioPipelineLifecycle:
 
+class TestAudioPipelineLifecycle:
     @pytest.mark.skipif(not _has_active_sink(), reason="No active audio sink")
     def test_start_stop(self):
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI") as mock_cls:
             mock_cls.return_value = MagicMock()
             pipeline = AudioPipeline(api_key="fake-key", buffer_seconds=15)
@@ -137,15 +143,17 @@ class TestAudioPipelineLifecycle:
 # force_flush
 # ---------------------------------------------------------------------------
 
-class TestForceFlush:
 
+class TestForceFlush:
     def test_force_flush_returns_str_without_start(self):
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI"):
             assert isinstance(AudioPipeline(api_key="fake").force_flush(), str)
 
     def test_force_flush_empty_buffer_no_api_call(self):
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI") as mock_cls:
             mock_client = MagicMock()
             mock_cls.return_value = mock_client
@@ -156,6 +164,7 @@ class TestForceFlush:
     def test_force_flush_silent_buffer_skips_whisper(self):
         """All-zero PCM (silence) must NOT trigger a Whisper call."""
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI") as mock_cls:
             mock_client = MagicMock()
             mock_cls.return_value = mock_client
@@ -166,6 +175,7 @@ class TestForceFlush:
 
     def test_force_flush_with_audio_calls_whisper(self):
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI") as mock_cls:
             mock_client = MagicMock()
             mock_client.audio.transcriptions.create.return_value = MagicMock(text="hello world")
@@ -204,6 +214,7 @@ class TestForceFlush:
 
     def test_get_full_transcript_accumulates_across_flushes(self):
         from src.audio_pipeline import AudioPipeline
+
         with patch("src.audio_pipeline.openai.OpenAI") as mock_cls:
             mock_client = MagicMock()
             mock_client.audio.transcriptions.create.side_effect = [

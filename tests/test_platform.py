@@ -9,8 +9,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from src.platform_detector import (
     AudioBackend,
     DisplayServer,
@@ -21,13 +19,12 @@ from src.platform_detector import (
     reset_cache,
 )
 
-
 # ---------------------------------------------------------------------------
 # PlatformInfo basic sanity
 # ---------------------------------------------------------------------------
 
-class TestPlatformInfo:
 
+class TestPlatformInfo:
     def test_default_fields_are_sensible(self):
         info = PlatformInfo()
         assert info.os_id == "unknown"
@@ -54,15 +51,15 @@ class TestPlatformInfo:
 # OS detection
 # ---------------------------------------------------------------------------
 
-class TestOsDetection:
 
+class TestOsDetection:
     def test_detect_os_reads_pretty_name(self):
         """Parse a minimal /etc/os-release like file."""
         detector = PlatformDetector()
         info = PlatformInfo()
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            f.write('ID=ubuntu\n')
+            f.write("ID=ubuntu\n")
             f.write('PRETTY_NAME="Ubuntu 22.04.5 LTS"\n')
             f.write('VERSION_ID="22.04"\n')
             os_release_path = f.name
@@ -71,7 +68,9 @@ class TestOsDetection:
             # Monkey-patch the path
             original = Path
             with patch.object(Path, "exists", return_value=True):
-                with patch.object(Path, "read_text", return_value=Path(os_release_path).read_text()):
+                with patch.object(
+                    Path, "read_text", return_value=Path(os_release_path).read_text()
+                ):
                     detector._detect_os(info)
 
             assert info.os_id == "ubuntu"
@@ -92,14 +91,16 @@ class TestOsDetection:
         info = PlatformInfo()
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            f.write('ID=fedora\n')
+            f.write("ID=fedora\n")
             f.write('PRETTY_NAME="Fedora Linux 39 (Workstation Edition)"\n')
             f.write('VERSION_ID="39"\n')
             os_release_path = f.name
 
         try:
             with patch.object(Path, "exists", return_value=True):
-                with patch.object(Path, "read_text", return_value=Path(os_release_path).read_text()):
+                with patch.object(
+                    Path, "read_text", return_value=Path(os_release_path).read_text()
+                ):
                     detector._detect_os(info)
             assert info.os_id == "fedora"
             assert info.os_version == "39"
@@ -111,8 +112,8 @@ class TestOsDetection:
 # Display server detection
 # ---------------------------------------------------------------------------
 
-class TestDisplayServer:
 
+class TestDisplayServer:
     def test_x11_from_session_type(self):
         detector = PlatformDetector()
         with patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True):
@@ -143,8 +144,8 @@ class TestDisplayServer:
 # Audio backend detection
 # ---------------------------------------------------------------------------
 
-class TestAudioBackendDetection:
 
+class TestAudioBackendDetection:
     def test_pulse_on_pipewire_detected(self, monkeypatch):
         """pactl info shows Server Name containing 'on PipeWire'."""
         detector = PlatformDetector()
@@ -250,8 +251,8 @@ class TestAudioBackendDetection:
 # GPU detection
 # ---------------------------------------------------------------------------
 
-class TestGpuDetection:
 
+class TestGpuDetection:
     FAKE_LSPCI_VGA = (
         "00:02.0 VGA compatible controller: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] (rev 0c)\n"
         "01:00.0 VGA compatible controller: NVIDIA Corporation GA106M [GeForce RTX 3060 Mobile] (rev a1)\n"
@@ -269,7 +270,9 @@ class TestGpuDetection:
     def test_integrated_only(self):
         """Only Intel integrated."""
         detector = PlatformDetector()
-        fake_out = "00:02.0 VGA compatible controller: Intel Corporation UHD Graphics 620 (rev 07)\n"
+        fake_out = (
+            "00:02.0 VGA compatible controller: Intel Corporation UHD Graphics 620 (rev 07)\n"
+        )
         with patch.object(detector, "_run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout=fake_out)
             gpu_type, vendor, model = detector._detect_gpu()
@@ -299,8 +302,8 @@ class TestGpuDetection:
 # Tool probing
 # ---------------------------------------------------------------------------
 
-class TestToolProbing:
 
+class TestToolProbing:
     def test_available_tools_found(self):
         """shutil.which returns valid paths for known tools."""
         detector = PlatformDetector()
@@ -315,8 +318,8 @@ class TestToolProbing:
 # Module-level singleton
 # ---------------------------------------------------------------------------
 
-class TestSingleton:
 
+class TestSingleton:
     def test_get_platform_info_returns_same_instance(self):
         reset_cache()
         a = get_platform_info()

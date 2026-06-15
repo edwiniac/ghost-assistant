@@ -6,12 +6,14 @@ Run with: python -m pytest tests/test_logger.py -v
 
 import json
 import os
+
 import pytest
 
 
 @pytest.fixture
 def logger(tmp_path):
     from src.logger import MeetingLogger
+
     log_file = str(tmp_path / "test_meeting_log.json")
     return MeetingLogger(log_path=log_file)
 
@@ -20,8 +22,8 @@ def logger(tmp_path):
 # File creation and structure
 # ---------------------------------------------------------------------------
 
-class TestFileInitialisation:
 
+class TestFileInitialisation:
     def test_log_file_created_on_init(self, logger):
         assert os.path.exists(logger._log_path)
 
@@ -37,6 +39,7 @@ class TestFileInitialisation:
 
     def test_nested_log_dir_created(self, tmp_path):
         from src.logger import MeetingLogger
+
         nested = str(tmp_path / "deep" / "nested" / "log.json")
         ml = MeetingLogger(log_path=nested)
         assert os.path.exists(nested)
@@ -46,8 +49,8 @@ class TestFileInitialisation:
 # Log methods write correct JSON structure
 # ---------------------------------------------------------------------------
 
-class TestLogTranscript:
 
+class TestLogTranscript:
     def test_log_transcript_type(self, logger):
         logger.log_transcript("hello world")
         data = logger.get_session_log()
@@ -76,7 +79,6 @@ class TestLogTranscript:
 
 
 class TestLogAIResponse:
-
     def test_ai_response_metadata(self, logger):
         logger.log_ai_response("- point 1\n- point 2", "openai", "gpt-4o")
         data = logger.get_session_log()
@@ -92,7 +94,6 @@ class TestLogAIResponse:
 
 
 class TestLogScreenshot:
-
     def test_log_screenshot_content(self, logger):
         path = "/tmp/ghost_screenshots/test.png"
         logger.log_screenshot(path)
@@ -108,7 +109,6 @@ class TestLogScreenshot:
 
 
 class TestLogSystem:
-
     def test_log_system_message(self, logger):
         logger.log_system("Custom system event")
         data = logger.get_session_log()
@@ -121,8 +121,8 @@ class TestLogSystem:
 # Session log retrieval
 # ---------------------------------------------------------------------------
 
-class TestSessionLogRetrieval:
 
+class TestSessionLogRetrieval:
     def test_get_session_log_returns_all_entries(self, logger):
         logger.log_transcript("t1")
         logger.log_transcript("t2")

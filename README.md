@@ -3,7 +3,7 @@
 > **Your invisible AI co-pilot for live meetings.** Listens, transcribes, and delivers real-time insights — never captured by screen share.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-180%20passing-brightgreen)](./tests/)
+[![Tests](https://img.shields.io/badge/tests-198%20passing-brightgreen)](./tests/)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 ---
@@ -117,6 +117,7 @@ Ghost appears as a subtle overlay on the right side of your screen. Start your m
 | `Ctrl+Shift+S` | Take screenshot + AI analysis |
 | `Ctrl+Shift+F` | Force-flush audio buffer |
 | `Ctrl+Shift+H` | Toggle Ghost visibility |
+| `Ctrl+Shift+X` | **Panic hide** — instantly hide + clear capture bounds |
 | `Ctrl+Shift+Q` | Quit Ghost |
 
 ### 🪵 Session Logging
@@ -230,16 +231,20 @@ Edit `ui.width`, `ui.height`, and `ui.opacity` in `config.yaml`.
 ## Development
 
 ```bash
-# Setup dev environment
-source .venv/bin/activate
-pip install -r requirements.txt
+# Setup dev environment (editable install + full toolchain)
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"        # or: pip install -r requirements-dev.txt
+pre-commit install              # lint/format/type-check on every commit
 
 # Run tests (off-screen Qt for CI/CD)
-python -m pytest tests/ -v
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ -v
 
-# Run with real display
-QT_QPA_PLATFORM=xcb python -m pytest tests/ -v
+# Full local gate (matches CI)
+ruff check src/ tests/ && ruff format --check src/ tests/ && mypy src/
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ --cov=src --cov-report=term-missing
 ```
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full contributor guide.
 
 ### Project Structure
 

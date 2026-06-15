@@ -7,15 +7,14 @@ Run with: python -m pytest tests/test_vision.py -v
 import base64
 import os
 import subprocess
-import tempfile
 
 import pytest
 from PIL import Image
 
-
 # ---------------------------------------------------------------------------
 # Module-level fixture: gates live capture tests on tool availability
 # ---------------------------------------------------------------------------
+
 
 def _find_screenshot_tool():
     for tool in ["maim", "scrot", "import"]:
@@ -30,9 +29,7 @@ _SCREENSHOT_TOOL = _find_screenshot_tool()
 @pytest.fixture(scope="module")
 def screenshot_tool():
     if _SCREENSHOT_TOOL is None:
-        pytest.skip(
-            "No screenshot tool installed — run: sudo apt install maim slop"
-        )
+        pytest.skip("No screenshot tool installed — run: sudo apt install maim slop")
     return _SCREENSHOT_TOOL
 
 
@@ -40,11 +37,12 @@ def screenshot_tool():
 # Test: tool availability (informational — never hard-fails)
 # ---------------------------------------------------------------------------
 
-class TestToolAvailability:
 
+class TestToolAvailability:
     def test_tool_detection_reports_correctly(self):
         """VisionCapture._detect_tool() should return the same tool we find manually."""
         from src.vision_capture import VisionCapture
+
         vc = VisionCapture()
         # Both should agree on what's installed
         assert vc._tool == _SCREENSHOT_TOOL  # may be None if nothing installed
@@ -54,11 +52,12 @@ class TestToolAvailability:
 # Test: live capture (skipped if no tool available)
 # ---------------------------------------------------------------------------
 
-class TestFullscreenCapture:
 
+class TestFullscreenCapture:
     def test_fullscreen_produces_valid_png(self, screenshot_tool, tmp_path):
         """capture_fullscreen() should produce a non-empty PNG file."""
         from src.vision_capture import VisionCapture
+
         vc = VisionCapture(save_dir=str(tmp_path))
         result = vc.capture_fullscreen()
         assert result.success, "capture_fullscreen() reported failure"
@@ -68,6 +67,7 @@ class TestFullscreenCapture:
     def test_base64_output_is_valid(self, screenshot_tool, tmp_path):
         """base64_data in CaptureResult should decode without error."""
         from src.vision_capture import VisionCapture
+
         vc = VisionCapture(save_dir=str(tmp_path))
         result = vc.capture_fullscreen()
         assert result.success
@@ -77,6 +77,7 @@ class TestFullscreenCapture:
     def test_get_latest_accessors(self, screenshot_tool, tmp_path):
         """After a capture, get_latest_base64 and get_latest_path should return values."""
         from src.vision_capture import VisionCapture
+
         vc = VisionCapture(save_dir=str(tmp_path))
         result = vc.capture_fullscreen()
         assert result.success
@@ -88,8 +89,8 @@ class TestFullscreenCapture:
 # Test: resize logic (no screenshot tool needed — pure Pillow)
 # ---------------------------------------------------------------------------
 
-class TestResizeLogic:
 
+class TestResizeLogic:
     def test_resize_large_image(self, tmp_path):
         """A 3000x2000 image should be resized to fit within 1920x1080."""
         from src.vision_capture import VisionCapture
