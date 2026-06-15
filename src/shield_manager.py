@@ -20,13 +20,13 @@ Three-layer screen-capture defense strategy
    and hides the window automatically. Reliable fallback for all GPUs.
 """
 
+import glob
 import logging
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -39,23 +39,24 @@ SHIELD_BOUNDS_FILE = "/tmp/.ghost-bounds"
 
 # Map of browser nicknames → binary names (resolved via $PATH)
 BROWSER_BINARIES: dict[str, str] = {
-    "chromium":      "chromium",
+    "chromium": "chromium",
     "google-chrome": "google-chrome",
-    "firefox":       "firefox",
-    "brave":         "brave-browser",
+    "firefox": "firefox",
+    "brave": "brave-browser",
 }
 
 # Fallback binary names tried when the primary isn't found
 BROWSER_FALLBACKS: dict[str, list[str]] = {
-    "chromium":      ["chromium-browser"],
+    "chromium": ["chromium-browser"],
     "google-chrome": ["google-chrome-stable"],
-    "brave":         ["brave"],
+    "brave": ["brave"],
 }
 
 
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class ShieldStatus:
@@ -70,11 +71,12 @@ class ShieldStatus:
                             "UNAVAILABLE" on integrated graphics.
         auto_hide:          "MONITORING" or "SHARING DETECTED".
     """
-    shield_active:    bool = False
+
+    shield_active: bool = False
     shield_available: bool = False
-    shield_so_path:   str  = ""
-    compositor_bypass: str  = "UNKNOWN"
-    auto_hide:         str  = "MONITORING"
+    shield_so_path: str = ""
+    compositor_bypass: str = "UNKNOWN"
+    auto_hide: str = "MONITORING"
 
     def shield_label(self) -> str:
         if self.shield_active:
@@ -83,13 +85,13 @@ class ShieldStatus:
             return "🛡️ INACTIVE"
         return "🛡️ UNAVAILABLE"
 
-    def shield_color(self) -> str:
+    def shield_color(self) -> tuple[int, int, int]:
         """Return RGB tuple for the shield badge."""
         if self.shield_active:
-            return (68, 170, 68)   # green
+            return (68, 170, 68)  # green
         if self.shield_available:
-            return (85, 85, 119)   # grey
-        return (68, 68, 68)        # dark grey
+            return (85, 85, 119)  # grey
+        return (68, 68, 68)  # dark grey
 
     def bypass_label(self) -> str:
         if "ACTIVE" in self.compositor_bypass:
@@ -116,6 +118,7 @@ class ShieldStatus:
 # ShieldManager
 # ---------------------------------------------------------------------------
 
+
 class ShieldManager:
     """Manages the ghost_shield.so LD_PRELOAD screen-capture shield.
 
@@ -131,7 +134,7 @@ class ShieldManager:
     * Write ``/tmp/.ghost-bounds`` so the shield knows what to blank.
     """
 
-    def __init__(self, project_root: Optional[Path] = None) -> None:
+    def __init__(self, project_root: Path | None = None) -> None:
         """
         Args:
             project_root:
@@ -156,7 +159,9 @@ class ShieldManager:
         try:
             result = subprocess.run(
                 ["file", str(self._so_path)],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
             return "shared object" in result.stdout
         except Exception:
@@ -180,10 +185,17 @@ class ShieldManager:
     def get_build_command(self) -> list[str]:
         """Return the gcc invocation to compile ghost_shield.so."""
         return [
-            "gcc", "-shared", "-fPIC", "-O2",
-            "-o", str(self._so_path),
+            "gcc",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-o",
+            str(self._so_path),
             str(self._source_path),
-            "-ldl", "-lX11", "-lXext", "-lXcomposite",
+            "-ldl",
+            "-lX11",
+            "-lXext",
+            "-lXcomposite",
         ]
 
     def build(self) -> bool:
@@ -204,13 +216,13 @@ class ShieldManager:
             logger.error("Shield source not found at %s", self._source_path)
             return False
 
-        logger.info(
-            "Building %s from %s ...", self._so_path.name, self._source_path
-        )
+        logger.info("Building %s from %s ...", self._so_path.name, self._source_path)
         try:
             result = subprocess.run(
                 self.get_build_command(),
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
                 cwd=str(self._project_root),
             )
             if result.returncode != 0:
@@ -250,7 +262,7 @@ class ShieldManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def find_browser(browser: str) -> Optional[str]:
+    def find_browser(browser: str) -> str | None:
         """Resolve a browser nickname or path to its absolute binary path.
 
         Args:
@@ -305,8 +317,7 @@ class ShieldManager:
         binary = self.find_browser(browser)
         if not binary:
             raise FileNotFoundError(
-                f"Browser '{browser}' not found. "
-                f"Supported: {', '.join(BROWSER_BINARIES)}"
+                f"Browser '{browser}' not found. Supported: {', '.join(BROWSER_BINARIES)}"
             )
         logger.info("Launching %s with shield (%s)", binary, self._so_path)
         return [binary]
@@ -323,7 +334,7 @@ class ShieldManager:
         env["LD_PRELOAD"] = f"{so}:{existing}" if existing else so
         return env
 
-    def launch_browser(self, browser: str) -> Optional[subprocess.Popen]:
+    def launch_browser(self, browser: str) -> subprocess.Popen | None:
         """Launch *browser* with the shield preloaded in a detached process.
 
         Returns the :class:`~subprocess.Popen` handle, or ``None`` on
@@ -338,7 +349,7 @@ class ShieldManager:
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,   # detach so closing Ghost doesn't kill browser
+                start_new_session=True,  # detach so closing Ghost doesn't kill browser
             )
             logger.info("Browser PID %d started with shield.", proc.pid)
             return proc
@@ -360,15 +371,19 @@ class ShieldManager:
         Note: requires read access to ``/proc/*/maps`` (no root needed).
         """
         so = str(self._so_path)
+        # Expand the glob in Python and pass the file list as argv — no shell,
+        # so the .so path can never be interpreted as a shell command.
+        maps_files = glob.glob("/proc/[0-9]*/maps")
+        if not maps_files:
+            return False
         try:
-            # Use shell glob to expand /proc/*/maps — cheaper than a Python walk.
             result = subprocess.run(
-                f'grep -lFq "{so}" /proc/*/maps 2>/dev/null',
-                capture_output=True, timeout=5,
-                shell=True, executable="/bin/bash",
+                ["grep", "-lFq", "--", so, *maps_files],
+                capture_output=True,
+                timeout=5,
             )
             return result.returncode == 0
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     # ------------------------------------------------------------------
@@ -386,11 +401,17 @@ class ShieldManager:
         try:
             result = subprocess.run(
                 ["lspci"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
             output = result.stdout.lower()
             discrete_keywords = [
-                "nvidia", "radeon", "geforce", "quadro", "rtx",
+                "nvidia",
+                "radeon",
+                "geforce",
+                "quadro",
+                "rtx",
             ]
             if any(kw in output for kw in discrete_keywords):
                 return "ACTIVE (discrete GPU)"

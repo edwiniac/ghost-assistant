@@ -9,12 +9,29 @@ import base64
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Optional
 
 import anthropic
 import openai
 
 logger = logging.getLogger(__name__)
+
+# Terminal (non-retryable) API errors — retrying these only wastes time.
+# Each SDK exposes its own exception classes; we collect the ones that mean
+# "this request will never succeed as-is" (bad key, no permission, bad input).
+_TERMINAL_API_ERRORS: tuple[type[Exception], ...] = tuple(
+    exc
+    for exc in (
+        getattr(openai, "AuthenticationError", None),
+        getattr(openai, "PermissionDeniedError", None),
+        getattr(openai, "BadRequestError", None),
+        getattr(openai, "NotFoundError", None),
+        getattr(anthropic, "AuthenticationError", None),
+        getattr(anthropic, "PermissionDeniedError", None),
+        getattr(anthropic, "BadRequestError", None),
+        getattr(anthropic, "NotFoundError", None),
+    )
+    if isinstance(exc, type) and issubclass(exc, Exception)
+)
 
 # ---------------------------------------------------------------------------
 # System prompts
@@ -84,20 +101,20 @@ Be ruthlessly concise. Omit filler, small talk, and anything not decision-releva
 # Abstract provider
 # ---------------------------------------------------------------------------
 
+
 class LLMProvider(ABC):
     @abstractmethod
     async def generate(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
-    ) -> str:
-        ...
+        image_b64: str | None = None,
+    ) -> str: ...
 
     async def generate_stream(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
-        on_chunk: Optional[Callable[[str], None]] = None,
+        image_b64: str | None = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Generate with streaming chunks via on_chunk callback.
 
@@ -114,15 +131,13 @@ class LLMProvider(ABC):
 # OpenAI provider
 # ---------------------------------------------------------------------------
 
-class OpenAIProvider(LLMProvider):
 
+class OpenAIProvider(LLMProvider):
     def __init__(self, api_key: str, model: str = "gpt-4o"):
         self._client = openai.AsyncOpenAI(api_key=api_key)
         self._model = model
 
-    def _build_messages(
-        self, messages: list[dict], image_b64: Optional[str]
-    ) -> list[dict]:
+    def _build_messages(self, messages: list[dict], image_b64: str | None) -> list[dict]:
         """Inject image into the last user message if provided."""
         msgs = list(messages)
         if image_b64:
@@ -134,13 +149,13 @@ class OpenAIProvider(LLMProvider):
                     "image_url": {"url": f"data:image/png;base64,{image_b64}"},
                 },
             ]
-            msgs = msgs[:-1] + [{"role": "user", "content": vision_content}]
+            msgs = [*msgs[:-1], {"role": "user", "content": vision_content}]
         return msgs
 
     async def generate(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
+        image_b64: str | None = None,
     ) -> str:
         msgs = self._build_messages(messages, image_b64)
         resp = await self._client.chat.completions.create(
@@ -153,8 +168,8 @@ class OpenAIProvider(LLMProvider):
     async def generate_stream(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
-        on_chunk: Optional[Callable[[str], None]] = None,
+        image_b64: str | None = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Stream completions token-by-token via on_chunk callback."""
         msgs = self._build_messages(messages, image_b64)
@@ -178,22 +193,20 @@ class OpenAIProvider(LLMProvider):
 # Gemini provider (google-genai SDK)
 # ---------------------------------------------------------------------------
 
-class GeminiProvider(LLMProvider):
 
+class GeminiProvider(LLMProvider):
     def __init__(self, api_key: str, model: str = "gemini-2.0-flash"):
         try:
             import google.genai as genai  # noqa: F401
-        except ImportError:
-            raise ImportError(
-                "google-genai not installed. Run: pip install google-genai"
-            )
+        except ImportError as exc:
+            raise ImportError("google-genai not installed. Run: pip install google-genai") from exc
         self._api_key = api_key
         self._model = model
 
     async def generate(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
+        image_b64: str | None = None,
     ) -> str:
         import google.genai as genai
         from google.genai import types as gtypes
@@ -216,9 +229,7 @@ class GeminiProvider(LLMProvider):
         if image_b64:
             img_bytes = base64.b64decode(image_b64)
             parts.append(
-                gtypes.Part(
-                    inline_data=gtypes.Blob(mime_type="image/png", data=img_bytes)
-                )
+                gtypes.Part(inline_data=gtypes.Blob(mime_type="image/png", data=img_bytes))
             )
 
         resp = await client.aio.models.generate_content(
@@ -232,8 +243,8 @@ class GeminiProvider(LLMProvider):
 # Claude provider
 # ---------------------------------------------------------------------------
 
-class ClaudeProvider(LLMProvider):
 
+class ClaudeProvider(LLMProvider):
     def __init__(self, api_key: str, model: str = "claude-sonnet-4-20250514"):
         self._client = anthropic.AsyncAnthropic(api_key=api_key)
         self._model = model
@@ -241,12 +252,10 @@ class ClaudeProvider(LLMProvider):
     def _build_request(
         self,
         messages: list[dict],
-        image_b64: Optional[str],
+        image_b64: str | None,
     ) -> tuple[str, list[dict]]:
         """Build system text and user content for the Claude API."""
-        system_text = next(
-            (m["content"] for m in messages if m["role"] == "system"), ""
-        )
+        system_text = next((m["content"] for m in messages if m["role"] == "system"), "")
         user_messages = [m for m in messages if m["role"] != "system"]
 
         content: list[dict] = []
@@ -269,7 +278,7 @@ class ClaudeProvider(LLMProvider):
     async def generate(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
+        image_b64: str | None = None,
     ) -> str:
         system_text, user_content = self._build_request(messages, image_b64)
         resp = await self._client.messages.create(
@@ -284,8 +293,8 @@ class ClaudeProvider(LLMProvider):
     async def generate_stream(
         self,
         messages: list[dict],
-        image_b64: Optional[str] = None,
-        on_chunk: Optional[Callable[[str], None]] = None,
+        image_b64: str | None = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Stream completions via the Claude streaming API."""
         system_text, user_content = self._build_request(messages, image_b64)
@@ -307,6 +316,7 @@ class ClaudeProvider(LLMProvider):
 # ---------------------------------------------------------------------------
 # AIBrain
 # ---------------------------------------------------------------------------
+
 
 class AIBrain:
     """
@@ -351,10 +361,10 @@ class AIBrain:
     async def get_suggestions(
         self,
         transcript: str,
-        image_b64: Optional[str] = None,
+        image_b64: str | None = None,
         context: str = "",
         latest_chunk: str = "",
-        on_chunk: Optional[Callable[[str], None]] = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Generate co-pilot suggestions for what was just said.
 
@@ -379,16 +389,13 @@ class AIBrain:
             system_content += f"\n\nMEETING CONTEXT (pre-loaded):\n{context}"
 
         if latest_chunk:
-            user_content = (
-                f"JUST SAID:\n{latest_chunk}"
-                f"\n\nFULL TRANSCRIPT SO FAR:\n{transcript}"
-            )
+            user_content = f"JUST SAID:\n{latest_chunk}\n\nFULL TRANSCRIPT SO FAR:\n{transcript}"
         else:
             user_content = f"TRANSCRIPT:\n{transcript}"
 
         messages = [
             {"role": "system", "content": system_content},
-            {"role": "user",   "content": user_content},
+            {"role": "user", "content": user_content},
         ]
         return await self._call_with_retry(messages, image_b64, on_chunk)
 
@@ -397,9 +404,9 @@ class AIBrain:
         user_message: str,
         transcript: str,
         history: list[dict],
-        image_b64: Optional[str] = None,
+        image_b64: str | None = None,
         context: str = "",
-        on_chunk: Optional[Callable[[str], None]] = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Respond to a direct user question in the context of the transcript.
 
@@ -434,7 +441,7 @@ class AIBrain:
             )
 
         messages = [{"role": "system", "content": system_content}]
-        messages.extend(history[-self._HISTORY_TURN_LIMIT:])
+        messages.extend(history[-self._HISTORY_TURN_LIMIT :])
         messages.append({"role": "user", "content": user_message})
 
         return await self._call_with_retry(messages, image_b64, on_chunk)
@@ -443,7 +450,7 @@ class AIBrain:
         self,
         transcript: str,
         context: str = "",
-        on_chunk: Optional[Callable[[str], None]] = None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Return a structured meeting summary (topic, decisions, action items).
 
@@ -468,14 +475,22 @@ class AIBrain:
 
         messages = [
             {"role": "system", "content": system_content},
-            {"role": "user",   "content": f"TRANSCRIPT:\n{transcript}"},
+            {"role": "user", "content": f"TRANSCRIPT:\n{transcript}"},
         ]
         return await self._call_with_retry(messages, None, on_chunk)
 
     def load_context(self, filepath: str) -> str:
-        """Read a .txt or .md context file. Truncates to 4 000 chars."""
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
+        """Read a .txt or .md context file. Truncates to 4 000 chars.
+
+        Returns an empty string (and logs) if the file cannot be read, so a
+        missing or unreadable context file never takes the app down.
+        """
+        try:
+            with open(filepath, encoding="utf-8") as f:
+                content = f.read()
+        except OSError as exc:
+            logger.warning(f"Could not read context file '{filepath}': {exc}")
+            return ""
         if len(content) > 4000:
             logger.warning(f"Context file '{filepath}' truncated to 4 000 chars.")
             content = content[:4000]
@@ -495,7 +510,7 @@ class AIBrain:
         """Keep only the most recent _TRANSCRIPT_WORD_LIMIT words."""
         words = transcript.split()
         if len(words) > self._TRANSCRIPT_WORD_LIMIT:
-            return " ".join(words[-self._TRANSCRIPT_WORD_LIMIT:])
+            return " ".join(words[-self._TRANSCRIPT_WORD_LIMIT :])
         return transcript
 
     def _build_provider(self, provider_name: str) -> LLMProvider:
@@ -520,15 +535,13 @@ class AIBrain:
                 model=cfg.get("model", "claude-sonnet-4-20250514"),
             )
         else:
-            raise ValueError(
-                f"Unknown provider: '{provider_name}'. Use openai, gemini, or claude."
-            )
+            raise ValueError(f"Unknown provider: '{provider_name}'. Use openai, gemini, or claude.")
 
     async def _call_with_retry(
         self,
         messages: list[dict],
-        image_b64: Optional[str],
-        on_chunk: Optional[Callable[[str], None]] = None,
+        image_b64: str | None,
+        on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Call provider with one retry on failure.
 
@@ -551,6 +564,14 @@ class AIBrain:
 
         try:
             return await _attempt(stream=bool(on_chunk))
+        except _TERMINAL_API_ERRORS as e:
+            # Auth / permission / bad-request errors will not succeed on retry —
+            # fail fast instead of burning the retry budget and the user's time.
+            logger.error(f"{provider_name} API call failed (not retryable): {e}")
+            return (
+                f"[AI Error: {provider_name} rejected the request "
+                f"({type(e).__name__}). Check your API key, model name, and plan.]"
+            )
         except Exception as e:
             logger.warning(f"{provider_name} API call failed, retrying: {e}")
             await asyncio.sleep(2)
@@ -560,6 +581,5 @@ class AIBrain:
             except Exception as e2:
                 logger.error(f"{provider_name} retry also failed: {e2}")
                 return (
-                    f"[AI Error: {provider_name} API call failed. "
-                    "Check your API key and network.]"
+                    f"[AI Error: {provider_name} API call failed. Check your API key and network.]"
                 )
