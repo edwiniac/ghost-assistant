@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Implementation Status
 
-All 6 phases complete (198 tests). Production-grade with platform auto-detection, three-layer screen-capture defense, streaming AI, and multi-provider support. Packaged via `pyproject.toml` (`pip install -e ".[dev]"`); CI enforces ruff lint+format, mypy, a Python 3.10–3.12 test matrix with coverage, and a pip-audit security scan.
+All 6 phases complete (204 tests). Production-grade with platform auto-detection, three-layer screen-capture defense, streaming AI, and multi-provider support. Packaged via `pyproject.toml` (`pip install -e ".[dev]"`); CI enforces ruff lint+format, mypy, a Python 3.10–3.12 test matrix with coverage, and a pip-audit security scan. A `--demo` flag runs the full overlay with a scripted meeting and canned AI output (no keys/audio) for showcasing.
 
 ## Commands
 

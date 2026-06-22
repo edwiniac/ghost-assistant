@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `--demo` showcase mode (`python -m src.main --demo`): runs the full overlay
+  with a scripted meeting transcript and canned co-pilot output, requiring no
+  API keys, no `config.yaml`, and no audio capture. Backed by `src/demo.py`.
 - `pyproject.toml` with full project metadata, a `ghost-assistant` console entry
   point, and centralized tooling config (ruff, mypy, pytest, coverage).
 - `LICENSE` (MIT) — the README advertised an MIT badge but no license file shipped.
@@ -32,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/proc/*/maps` via an argument-list `grep`, removing the injection surface.
 
 ### Fixed
+- **Claude streaming was broken:** `ClaudeProvider.generate_stream` used a
+  synchronous `with`/`for` on Anthropic's *async* stream manager, which would
+  raise at runtime. Now uses `async with` / `async for`; covered by a new test.
+- **Headless/`--help` crash:** `pynput` was imported at module load, which
+  connects to X at import time. It's now imported lazily inside `main()`, so
+  `--help` and headless imports work and a hotkey-backend failure degrades to
+  "use the UI" instead of crashing.
+- Defensive `None` handling for Qt accessors (`primaryScreen`, scrollbar) and
+  the PIL `Resampling.LANCZOS` API; mypy is clean.
 - Removed dead/no-op parsing branch in native-PipeWire default-sink discovery.
 - `AIBrain.load_context()` and `MeetingLogger` now fail soft on unreadable or
   full-disk conditions instead of crashing the app.

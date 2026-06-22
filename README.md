@@ -3,7 +3,7 @@
 > **Your invisible AI co-pilot for live meetings.** Listens, transcribes, and delivers real-time insights — never captured by screen share.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-198%20passing-brightgreen)](./tests/)
+[![Tests](https://img.shields.io/badge/tests-204%20passing-brightgreen)](./tests/)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 ---
@@ -46,6 +46,16 @@ python -m src.main
 ```
 
 Ghost appears as a subtle overlay on the right side of your screen. Start your meeting — Ghost listens and transcribes. Type questions or commands (like `summarize`) in the chat box.
+
+### Try it instantly (demo mode)
+
+No API keys, no audio setup, no live meeting required — see the overlay in action with a scripted meeting and canned co-pilot output:
+
+```bash
+python -m src.main --demo
+```
+
+Demo mode runs the real UI (hotkeys, chat, stealth badges, screen-share auto-hide) but swaps in a fake brain and a scripted transcript, so it's perfect for screenshots and showcasing.
 
 ---
 

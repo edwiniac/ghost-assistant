@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pynput import keyboard
 from PyQt6.QtWidgets import QApplication
 
 from src.ai_brain import AIBrain
@@ -26,6 +25,10 @@ from src.shield_manager import ShieldManager
 from src.ui_shell import GhostWindow
 from src.vision_capture import VisionCapture
 
+# NOTE: ``pynput`` is imported lazily inside main() — importing it connects to
+# the X server at import time, which would crash ``--help`` and any headless
+# invocation. Deferring it keeps the module importable everywhere.
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -35,6 +38,14 @@ logger = logging.getLogger(__name__)
 
 _VALID_PROVIDERS = ("openai", "gemini", "claude")
 _PLACEHOLDER_KEYS = {"", "YOUR_KEY", "YOUR_CLAUDE_KEY", "YOUR_GEMINI_KEY", "sk-..."}
+
+# In-memory config used by --demo so the app runs with no config.yaml/keys.
+_DEMO_CONFIG: dict[str, Any] = {
+    "ai": {"provider": "demo", "demo": {"model": "ghost-demo"}},
+    "audio": {"backend": "auto", "buffer_seconds": 7},
+    "ui": {"opacity": 0.93, "width": 420, "height": 620, "position": "right"},
+    "shield": {"launch_browser": "none"},
+}
 
 
 class ConfigError(ValueError):
@@ -115,6 +126,15 @@ def _parse_args() -> argparse.Namespace:
             "Overrides shield.launch_browser in config.yaml."
         ),
     )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help=(
+            "Showcase mode: run the overlay with a scripted meeting and canned "
+            "AI output. Requires no API keys, no config.yaml, and no audio "
+            "capture — useful for demos and screenshots."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -137,7 +157,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 1. Config
     # ------------------------------------------------------------------
-    config = _load_config()
+    if args.demo:
+        logger.info("Running in DEMO mode — no API keys or audio capture used.")
+        config = _DEMO_CONFIG
+    else:
+        config = _load_config()
     ai_cfg = config["ai"]
 
     # ------------------------------------------------------------------
@@ -186,7 +210,12 @@ def main() -> None:
     meeting_logger = MeetingLogger()
     ghost = GhostWindow(shield_manager=shield if shield_available else None)
     vision = VisionCapture()
-    ai_brain = AIBrain(config)
+    if args.demo:
+        from src.demo import DemoAIBrain
+
+        ai_brain: Any = DemoAIBrain()
+    else:
+        ai_brain = AIBrain(config)
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-worker")
 
     # Conversation history for the chat interface. Mutated from AI worker
@@ -327,13 +356,21 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 7. Audio pipeline
     # ------------------------------------------------------------------
-    audio = AudioPipeline(
-        api_key=ai_cfg["openai"]["api_key"],
-        buffer_seconds=config["audio"]["buffer_seconds"],
-        backend=config["audio"].get("backend", "auto"),
-        on_transcript=on_transcript,
-        on_transcribing=on_transcribing,
-    )
+    if args.demo:
+        from src.demo import DemoAudioPipeline
+
+        audio: Any = DemoAudioPipeline(
+            on_transcript=on_transcript,
+            on_transcribing=on_transcribing,
+        )
+    else:
+        audio = AudioPipeline(
+            api_key=ai_cfg["openai"]["api_key"],
+            buffer_seconds=config["audio"]["buffer_seconds"],
+            backend=config["audio"].get("backend", "auto"),
+            on_transcript=on_transcript,
+            on_transcribing=on_transcribing,
+        )
 
     # ------------------------------------------------------------------
     # 8. Chat input → AI
@@ -387,7 +424,12 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 10. pynput global hotkeys
     # ------------------------------------------------------------------
+    # Imported here (not at module top) because importing pynput connects to
+    # the X server — deferring it keeps --help and headless imports working,
+    # and a hotkey-backend failure degrades to "use the UI" instead of a crash.
     try:
+        from pynput import keyboard
+
         hotkey_listener = keyboard.GlobalHotKeys(
             {
                 "<ctrl>+<shift>+s": hotkey_screenshot,
