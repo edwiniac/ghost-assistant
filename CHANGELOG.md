@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Periodic re-assertion of `_NET_WM_BYPASS_COMPOSITOR` so hardware-overlay
   stealth survives compositor restarts and window remaps.
 
+### Security
+- Bumped Pillow to `>=12.2.0` to clear 7 known CVEs in 11.x flagged by
+  `pip-audit` (PYSEC-2026-165, CVE-2026-25990/40192/42309/42310/42311).
+  Pillow 12 still supports the project's Python 3.10 floor.
+
 ### Changed
 - `ShieldManager.is_active()` no longer shells out with `shell=True`; it scans
   `/proc/*/maps` via an argument-list `grep`, removing the injection surface.
