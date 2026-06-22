@@ -8,10 +8,10 @@ import base64
 import io
 import logging
 import os
+import shutil
 import subprocess
 import time
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 from PIL import Image
 
@@ -42,8 +42,8 @@ class VisionCapture:
     ):
         self._save_dir = save_dir
         self._max_dimension = max_dimension
-        self._latest_filepath: Optional[str] = None
-        self._latest_base64: Optional[str] = None
+        self._latest_filepath: str | None = None
+        self._latest_base64: str | None = None
 
         os.makedirs(save_dir, exist_ok=True)
         self._tool = self._detect_tool()
@@ -69,11 +69,11 @@ class VisionCapture:
         filepath = self._new_filepath()
         return self._capture(filepath, region=True)
 
-    def get_latest_base64(self) -> Optional[str]:
+    def get_latest_base64(self) -> str | None:
         """Return the base64 string of the most recent successful capture."""
         return self._latest_base64
 
-    def get_latest_path(self) -> Optional[str]:
+    def get_latest_path(self) -> str | None:
         """Return the file path of the most recent successful capture."""
         return self._latest_filepath
 
@@ -81,14 +81,10 @@ class VisionCapture:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _detect_tool(self) -> Optional[str]:
+    def _detect_tool(self) -> str | None:
         """Return the first available screenshot tool."""
         for tool in self._TOOLS:
-            result = subprocess.run(
-                ["which", tool],
-                capture_output=True,
-            )
-            if result.returncode == 0:
+            if shutil.which(tool):
                 return tool
         return None
 
@@ -103,39 +99,32 @@ class VisionCapture:
 
         if not self._tool:
             logger.error("No screenshot tool available.")
-            return CaptureResult(
-                success=False, filepath="", base64_data="", timestamp=timestamp
-            )
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
 
         cmd = self._build_command(self._tool, filepath, region)
         try:
             proc = subprocess.run(cmd, capture_output=True, timeout=30)
         except subprocess.TimeoutExpired:
             logger.error("Screenshot command timed out.")
-            return CaptureResult(
-                success=False, filepath="", base64_data="", timestamp=timestamp
-            )
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
         except FileNotFoundError:
             logger.error(f"Screenshot tool '{self._tool}' not found.")
-            return CaptureResult(
-                success=False, filepath="", base64_data="", timestamp=timestamp
-            )
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
 
         # Non-zero exit (e.g. ESC pressed during region select) → cancelled
         if proc.returncode != 0:
             logger.info("Screenshot cancelled or failed (user may have pressed ESC).")
-            return CaptureResult(
-                success=False, filepath="", base64_data="", timestamp=timestamp
-            )
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
 
         # Verify file exists and is non-empty
         if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
             logger.error("Screenshot file missing or empty after capture.")
-            return CaptureResult(
-                success=False, filepath="", base64_data="", timestamp=timestamp
-            )
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
 
         b64 = self._process_image(filepath)
+        if not b64:
+            logger.error("Captured screenshot could not be processed.")
+            return CaptureResult(success=False, filepath="", base64_data="", timestamp=timestamp)
         self._latest_filepath = filepath
         self._latest_base64 = b64
 
@@ -166,16 +155,23 @@ class VisionCapture:
         """
         Resize image if larger than max_dimension × 1080, then return base64 string.
         Resizes in-place (overwrites the file).
+
+        Returns an empty string if the file is not a valid image or cannot be
+        written, so a corrupt capture degrades gracefully instead of crashing.
         """
-        img = Image.open(filepath)
-        w, h = img.size
+        try:
+            img: Image.Image = Image.open(filepath)
+            w, h = img.size
 
-        if w > self._max_dimension or h > 1080:
-            ratio = min(self._max_dimension / w, 1080 / h)
-            new_size = (int(w * ratio), int(h * ratio))
-            img = img.resize(new_size, Image.LANCZOS)
-            img.save(filepath, "PNG")
+            if w > self._max_dimension or h > 1080:
+                ratio = min(self._max_dimension / w, 1080 / h)
+                new_size = (int(w * ratio), int(h * ratio))
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
+                img.save(filepath, "PNG")
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return base64.b64encode(buf.getvalue()).decode("utf-8")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return base64.b64encode(buf.getvalue()).decode("utf-8")
+        except (OSError, ValueError) as exc:
+            logger.error(f"Failed to process screenshot '{filepath}': {exc}")
+            return ""

@@ -9,12 +9,13 @@ import asyncio
 import logging
 import signal
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import yaml
 from PyQt6.QtWidgets import QApplication
-from pynput import keyboard
 
 from src.ai_brain import AIBrain
 from src.audio_pipeline import AudioPipeline
@@ -24,6 +25,10 @@ from src.shield_manager import ShieldManager
 from src.ui_shell import GhostWindow
 from src.vision_capture import VisionCapture
 
+# NOTE: ``pynput`` is imported lazily inside main() — importing it connects to
+# the X server at import time, which would crash ``--help`` and any headless
+# invocation. Deferring it keeps the module importable everywhere.
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -31,15 +36,79 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path: str = "config.yaml") -> dict:
+_VALID_PROVIDERS = ("openai", "gemini", "claude")
+_PLACEHOLDER_KEYS = {"", "YOUR_KEY", "YOUR_CLAUDE_KEY", "YOUR_GEMINI_KEY", "sk-..."}
+
+# In-memory config used by --demo so the app runs with no config.yaml/keys.
+_DEMO_CONFIG: dict[str, Any] = {
+    "ai": {"provider": "demo", "demo": {"model": "ghost-demo"}},
+    "audio": {"backend": "auto", "buffer_seconds": 7},
+    "ui": {"opacity": 0.93, "width": 420, "height": 620, "position": "right"},
+    "shield": {"launch_browser": "none"},
+}
+
+
+class ConfigError(ValueError):
+    """Raised when config.yaml is missing required keys or has invalid values."""
+
+
+def _load_config(path: str = "config.yaml") -> dict[str, Any]:
     config_path = Path(path)
     if not config_path.exists():
         raise FileNotFoundError(
             f"config.yaml not found at '{config_path.resolve()}'. "
-            "Copy the template and fill in your API keys."
+            "Copy config.yaml.example to config.yaml and fill in your API keys."
         )
-    with open(config_path, "r") as f:
-        return yaml.safe_load(f)
+    with open(config_path) as f:
+        config = yaml.safe_load(f)
+    if not isinstance(config, dict):
+        raise ConfigError("config.yaml must contain a YAML mapping at the top level.")
+    _validate_config(config)
+    return config
+
+
+def _validate_config(config: dict[str, Any]) -> None:
+    """Validate required structure and that the active provider has an API key.
+
+    Fails fast with an actionable message rather than crashing later with an
+    opaque KeyError deep inside a worker thread.
+    """
+    ai = config.get("ai")
+    if not isinstance(ai, dict):
+        raise ConfigError("config.yaml is missing the 'ai:' section.")
+
+    provider = ai.get("provider")
+    if provider not in _VALID_PROVIDERS:
+        raise ConfigError(
+            f"ai.provider is '{provider}'. Must be one of: {', '.join(_VALID_PROVIDERS)}."
+        )
+
+    provider_cfg = ai.get(provider)
+    if not isinstance(provider_cfg, dict):
+        raise ConfigError(f"config.yaml is missing the 'ai.{provider}:' section.")
+
+    api_key = str(provider_cfg.get("api_key", "")).strip()
+    if api_key in _PLACEHOLDER_KEYS:
+        raise ConfigError(
+            f"ai.{provider}.api_key is empty or still a placeholder. "
+            "Add your real API key to config.yaml."
+        )
+
+    # OpenAI Whisper is always used for transcription regardless of chat provider.
+    openai_cfg = ai.get("openai")
+    if (
+        not isinstance(openai_cfg, dict)
+        or not str(openai_cfg.get("api_key", "")).strip()
+        or str(openai_cfg.get("api_key", "")).strip() in _PLACEHOLDER_KEYS
+    ):
+        raise ConfigError(
+            "ai.openai.api_key is required for audio transcription (Whisper), "
+            "even when the chat provider is gemini or claude. Add it to config.yaml."
+        )
+
+    audio = config.get("audio")
+    if not isinstance(audio, dict) or "buffer_seconds" not in audio:
+        raise ConfigError("config.yaml is missing 'audio.buffer_seconds'.")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -55,6 +124,15 @@ def _parse_args() -> argparse.Namespace:
             "Launch a browser with the ghost_shield.so LD_PRELOAD shield. "
             "'none' disables browser launch. "
             "Overrides shield.launch_browser in config.yaml."
+        ),
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help=(
+            "Showcase mode: run the overlay with a scripted meeting and canned "
+            "AI output. Requires no API keys, no config.yaml, and no audio "
+            "capture — useful for demos and screenshots."
         ),
     )
     return parser.parse_args()
@@ -79,7 +157,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 1. Config
     # ------------------------------------------------------------------
-    config = _load_config()
+    if args.demo:
+        logger.info("Running in DEMO mode — no API keys or audio capture used.")
+        config = _DEMO_CONFIG
+    else:
+        config = _load_config()
     ai_cfg = config["ai"]
 
     # ------------------------------------------------------------------
@@ -106,12 +188,16 @@ def main() -> None:
     platform = get_platform_info()
     logger.info(
         "Ghost Assistant starting on %s (%s), %s, audio=%s",
-        platform.os_name, platform.kernel, platform.arch,
+        platform.os_name,
+        platform.kernel,
+        platform.arch,
         platform.audio_backend.value,
     )
     logger.info(
         "Display: %s | GPU: %s/%s",
-        platform.display_server.value, platform.gpu_vendor, platform.gpu_model,
+        platform.display_server.value,
+        platform.gpu_vendor,
+        platform.gpu_model,
     )
     if platform.available_screenshot_tools:
         logger.info("Screenshot tools: %s", ", ".join(platform.available_screenshot_tools))
@@ -124,11 +210,18 @@ def main() -> None:
     meeting_logger = MeetingLogger()
     ghost = GhostWindow(shield_manager=shield if shield_available else None)
     vision = VisionCapture()
-    ai_brain = AIBrain(config)
+    if args.demo:
+        from src.demo import DemoAIBrain
+
+        ai_brain: Any = DemoAIBrain()
+    else:
+        ai_brain = AIBrain(config)
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-worker")
 
-    # Conversation history for the chat interface
+    # Conversation history for the chat interface. Mutated from AI worker
+    # threads and read from the Qt thread, so all access goes through this lock.
     conversation_history: list[dict] = []
+    history_lock = threading.Lock()
 
     # Context from context/meeting_context.md (loaded once at startup)
     _meeting_context = ""
@@ -145,7 +238,15 @@ def main() -> None:
 
     def _active_model() -> str:
         p = _active_provider()
-        return ai_cfg[p]["model"]
+        return ai_cfg[p].get("model", "unknown")
+
+    def _history_snapshot() -> list[dict]:
+        with history_lock:
+            return list(conversation_history)
+
+    def _history_append(*entries: dict) -> None:
+        with history_lock:
+            conversation_history.extend(entries)
 
     # ------------------------------------------------------------------
     # 5. AI dispatch helpers
@@ -153,12 +254,14 @@ def main() -> None:
 
     def _submit(fn) -> None:
         """Submit a callable to the thread pool, logging any exception."""
+
         def _safe():
             try:
                 fn()
             except Exception as e:
                 logger.error(f"AI worker error: {e}", exc_info=True)
                 ghost.set_status("Error — check logs.")
+
         executor.submit(_safe)
 
     def _dispatch_chat(user_message: str, image_b64=None) -> None:
@@ -170,9 +273,7 @@ def main() -> None:
             transcript = audio.get_full_transcript()
 
             def _sum_task():
-                result = _run_ai(
-                    ai_brain.summarize(transcript, context=_meeting_context)
-                )
+                result = _run_ai(ai_brain.summarize(transcript, context=_meeting_context))
                 meeting_logger.log_ai_response(result, _active_provider(), _active_model())
                 ghost.append_ai_message(result, label="SUMMARY")
                 ghost.set_status("Listening…")
@@ -189,13 +290,15 @@ def main() -> None:
                 ai_brain.chat(
                     user_message=user_message,
                     transcript=transcript,
-                    history=list(conversation_history),
+                    history=_history_snapshot(),
                     image_b64=image_b64,
                     context=_meeting_context,
                 )
             )
-            conversation_history.append({"role": "user",      "content": user_message})
-            conversation_history.append({"role": "assistant",  "content": result})
+            _history_append(
+                {"role": "user", "content": user_message},
+                {"role": "assistant", "content": result},
+            )
             meeting_logger.log_ai_response(result, _active_provider(), _active_model())
             ghost.append_ai_message(result)
             ghost.set_status("Listening…")
@@ -224,7 +327,7 @@ def main() -> None:
             if not result or result.strip() == "-":
                 ghost.set_status("Listening…")
                 return
-            conversation_history.append({"role": "assistant", "content": result})
+            _history_append({"role": "assistant", "content": result})
             meeting_logger.log_ai_response(result, _active_provider(), _active_model())
             ghost.append_ai_message(result, label=label)
             ghost.set_status("Listening…")
@@ -253,13 +356,21 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 7. Audio pipeline
     # ------------------------------------------------------------------
-    audio = AudioPipeline(
-        api_key=ai_cfg["openai"]["api_key"],
-        buffer_seconds=config["audio"]["buffer_seconds"],
-        backend=config["audio"].get("backend", "auto"),
-        on_transcript=on_transcript,
-        on_transcribing=on_transcribing,
-    )
+    if args.demo:
+        from src.demo import DemoAudioPipeline
+
+        audio: Any = DemoAudioPipeline(
+            on_transcript=on_transcript,
+            on_transcribing=on_transcribing,
+        )
+    else:
+        audio = AudioPipeline(
+            api_key=ai_cfg["openai"]["api_key"],
+            buffer_seconds=config["audio"]["buffer_seconds"],
+            backend=config["audio"].get("backend", "auto"),
+            on_transcript=on_transcript,
+            on_transcribing=on_transcribing,
+        )
 
     # ------------------------------------------------------------------
     # 8. Chat input → AI
@@ -303,22 +414,34 @@ def main() -> None:
     def hotkey_toggle() -> None:
         ghost.toggle_visibility()
 
+    def hotkey_panic() -> None:
+        logger.info("Hotkey: panic hide")
+        ghost.panic_hide()
+
     def hotkey_quit() -> None:
         _shutdown()
 
     # ------------------------------------------------------------------
     # 10. pynput global hotkeys
     # ------------------------------------------------------------------
+    # Imported here (not at module top) because importing pynput connects to
+    # the X server — deferring it keeps --help and headless imports working,
+    # and a hotkey-backend failure degrades to "use the UI" instead of a crash.
     try:
-        hotkey_listener = keyboard.GlobalHotKeys({
-            "<ctrl>+<shift>+s": hotkey_screenshot,
-            "<ctrl>+<shift>+f": hotkey_force_flush,
-            "<ctrl>+<shift>+h": hotkey_toggle,
-            "<ctrl>+<shift>+q": hotkey_quit,
-        })
+        from pynput import keyboard
+
+        hotkey_listener = keyboard.GlobalHotKeys(
+            {
+                "<ctrl>+<shift>+s": hotkey_screenshot,
+                "<ctrl>+<shift>+f": hotkey_force_flush,
+                "<ctrl>+<shift>+h": hotkey_toggle,
+                "<ctrl>+<shift>+x": hotkey_panic,
+                "<ctrl>+<shift>+q": hotkey_quit,
+            }
+        )
         hotkey_listener.daemon = True
         hotkey_listener.start()
-        logger.info("Hotkeys registered: Ctrl+Shift+{S,F,H,Q}")
+        logger.info("Hotkeys registered: Ctrl+Shift+{S,F,H,X,Q}")
     except Exception as e:
         logger.warning(f"Could not register hotkeys: {e}. Use the UI instead.")
 
@@ -333,7 +456,8 @@ def main() -> None:
         else:
             logger.warning(
                 "Shielded browser requested but ghost_shield.so not available. "
-                "Launching '%s' without shield.", browser_choice
+                "Launching '%s' without shield.",
+                browser_choice,
             )
 
     # ------------------------------------------------------------------
@@ -350,7 +474,7 @@ def main() -> None:
         meeting_logger.log_system("Session ended")
         app.quit()
 
-    signal.signal(signal.SIGINT,  _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
     # ------------------------------------------------------------------
@@ -374,9 +498,7 @@ def main() -> None:
         )
     else:
         ghost.set_shield_status(False, False)
-        ghost.append_system_note(
-            "🛡️ Shield unavailable — auto-hide is your primary defense."
-        )
+        ghost.append_system_note("🛡️ Shield unavailable — auto-hide is your primary defense.")
 
     meeting_logger.log_system("Ghost Assistant started")
     logger.info("Ghost Assistant running. Ctrl+Shift+Q to quit.")

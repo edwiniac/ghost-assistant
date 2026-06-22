@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 @pytest.fixture
 def shield_manager():
     """Return a ShieldManager pointed at a temp directory with source."""
-    from src.shield_manager import ShieldManager, SHIELD_SO_FILENAME
+    from src.shield_manager import ShieldManager
 
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -54,8 +54,8 @@ def built_shield(shield_manager):
 # Build & availability
 # ============================================================================
 
-class TestAvailability:
 
+class TestAvailability:
     def test_is_built_false_when_so_missing(self, shield_manager):
         assert shield_manager.is_built() is False
 
@@ -69,6 +69,7 @@ class TestAvailability:
     def test_is_built_true_for_real_so(self):
         """The production ghost_shield.so in the real project should be valid."""
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         # The real project may or may not have the .so built — just verify
         # the method doesn't crash.
@@ -77,22 +78,24 @@ class TestAvailability:
 
     def test_is_gcc_available_returns_bool(self):
         from src.shield_manager import ShieldManager
+
         assert isinstance(ShieldManager.is_gcc_available(), bool)
 
     def test_source_path_points_to_c_file(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         assert sm.source_path.endswith("ghost_shield.c")
         assert os.path.isfile(sm.source_path)
 
     def test_so_path_sets_correct_filename(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         assert sm.so_path.endswith("ghost_shield.so")
 
 
 class TestBuild:
-
     def test_get_build_command_structure(self, shield_manager):
         cmd = shield_manager.get_build_command()
         assert cmd[0] == "gcc"
@@ -146,10 +149,11 @@ class TestBuild:
 # Browser resolution
 # ============================================================================
 
-class TestFindBrowser:
 
+class TestFindBrowser:
     def test_find_chromium(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         result = sm.find_browser("chromium")
         # May be None if chromium isn't installed — that's fine
@@ -157,31 +161,35 @@ class TestFindBrowser:
 
     def test_find_firefox(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         result = sm.find_browser("firefox")
         assert result is None or os.path.isabs(result)
 
     def test_find_unknown_browser(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         assert sm.find_browser("nonexistent-browser-xyz") is None
 
     def test_find_absolute_path(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         # /usr/bin/ls always exists on Linux; use realpath to match
         import os
+
         result = sm.find_browser("/usr/bin/ls")
         assert result == os.path.realpath("/usr/bin/ls")
 
     def test_find_absolute_path_missing(self):
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
         assert sm.find_browser("/nonexistent/path/to/browser") is None
 
 
 class TestBrowserLaunch:
-
     def test_get_launch_command_requires_built_so(self, shield_manager):
         with pytest.raises(RuntimeError, match="ghost_shield.so not found"):
             shield_manager.get_launch_command("firefox")
@@ -221,8 +229,8 @@ class TestBrowserLaunch:
 # Runtime status
 # ============================================================================
 
-class TestIsActive:
 
+class TestIsActive:
     def test_is_active_returns_bool(self, built_shield):
         assert isinstance(built_shield.is_active(), bool)
 
@@ -248,21 +256,24 @@ class TestIsActive:
 # GPU / compositor bypass
 # ============================================================================
 
-class TestCompositorBypass:
 
+class TestCompositorBypass:
     def test_returns_string(self):
         from src.shield_manager import ShieldManager
+
         result = ShieldManager._check_compositor_bypass()
         assert isinstance(result, str)
         assert len(result) > 0
 
     def test_handles_lspci_failure(self):
         from src.shield_manager import ShieldManager
+
         with patch("subprocess.run", side_effect=OSError):
             assert ShieldManager._check_compositor_bypass() == "UNKNOWN"
 
     def test_detects_integrated_gpu(self):
         from src.shield_manager import ShieldManager
+
         with patch("subprocess.run") as mock_run:
             mock_run.return_value.stdout = """
 00:02.0 VGA compatible controller: Intel Corporation UHD Graphics 620
@@ -272,6 +283,7 @@ class TestCompositorBypass:
 
     def test_detects_discrete_gpu(self):
         from src.shield_manager import ShieldManager
+
         with patch("subprocess.run") as mock_run:
             mock_run.return_value.stdout = """
 01:00.0 VGA compatible controller: NVIDIA Corporation GA106 [GeForce RTX 3060]
@@ -284,11 +296,12 @@ class TestCompositorBypass:
 # Combined status
 # ============================================================================
 
-class TestGetStatus:
 
+class TestGetStatus:
     def test_get_status_returns_ShieldStatus(self, built_shield):
         status = built_shield.get_status()
         from src.shield_manager import ShieldStatus
+
         assert isinstance(status, ShieldStatus)
 
     def test_get_status_reflects_auto_hide(self, built_shield):
@@ -322,10 +335,11 @@ class TestGetStatus:
 # Bounds file
 # ============================================================================
 
-class TestBoundsFile:
 
+class TestBoundsFile:
     def test_write_bounds_creates_file(self):
         from src.shield_manager import ShieldManager
+
         with tempfile.NamedTemporaryFile(delete=False) as f:
             tmp_path = f.name
 
@@ -338,12 +352,14 @@ class TestBoundsFile:
 
     def test_write_bounds_zero_region(self):
         from src.shield_manager import ShieldManager
+
         ShieldManager.write_bounds(0, 0, 0, 0)
         content = Path("/tmp/.ghost-bounds").read_text().strip()
         assert content == "0 0 0 0"
 
     def test_clear_bounds_writes_zeros(self):
         from src.shield_manager import ShieldManager
+
         ShieldManager.clear_bounds()
         content = Path("/tmp/.ghost-bounds").read_text().strip()
         assert content == "0 0 0 0"
@@ -353,24 +369,29 @@ class TestBoundsFile:
 # Edge cases
 # ============================================================================
 
-class TestEdgeCases:
 
+class TestEdgeCases:
     def test_project_root_default(self):
         """ShieldManager() should auto-detect project root from file location."""
         from src.shield_manager import ShieldManager
+
         sm = ShieldManager()
-        # The project root at runtime should contain config.yaml
-        cfg = sm._project_root / "config.yaml"
-        assert cfg.exists(), f"Expected config.yaml at {cfg}"
+        # The project root should be the repo root. Assert on a committed file
+        # (config.yaml.example), not config.yaml, which is git-ignored and may
+        # not exist on a clean checkout / in CI.
+        marker = sm._project_root / "config.yaml.example"
+        assert marker.exists(), f"Expected config.yaml.example at {marker}"
 
     def test_custom_project_root(self):
         from src.shield_manager import ShieldManager
+
         with tempfile.TemporaryDirectory() as tmp:
             sm = ShieldManager(project_root=Path(tmp))
             assert sm._project_root == Path(tmp)
 
     def test_browser_fallbacks_are_valid(self):
         """BROWSER_FALLBACKS should map to known BROWSER_BINARIES keys."""
-        from src.shield_manager import BROWSER_FALLBACKS, BROWSER_BINARIES
+        from src.shield_manager import BROWSER_BINARIES, BROWSER_FALLBACKS
+
         for key in BROWSER_FALLBACKS:
             assert key in BROWSER_BINARIES, f"Fallback key '{key}' not in BROWSER_BINARIES"

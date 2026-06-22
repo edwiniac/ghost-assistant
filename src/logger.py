@@ -9,10 +9,9 @@ import datetime
 import fcntl
 import json
 import logging
-import os
 import shutil
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -47,13 +46,11 @@ class MeetingLogger:
     def __init__(
         self,
         log_path: str = "logs/meeting_log.json",
-        max_sessions: Optional[int] = None,
+        max_sessions: int | None = None,
     ):
         self._log_path = Path(log_path)
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._max_sessions = (
-            max_sessions if max_sessions is not None else _DEFAULT_MAX_SESSIONS
-        )
+        self._max_sessions = max_sessions if max_sessions is not None else _DEFAULT_MAX_SESSIONS
 
         # Initialise file with an empty JSON array if it doesn't exist
         if not self._log_path.exists():
@@ -73,9 +70,7 @@ class MeetingLogger:
 
     def log_ai_response(self, text: str, provider: str, model: str) -> None:
         """Log an AI response with provider/model metadata."""
-        self._write_entry(
-            "ai_response", text, {"provider": provider, "model": model}
-        )
+        self._write_entry("ai_response", text, {"provider": provider, "model": model})
 
     def log_screenshot(self, filepath: str) -> None:
         """Log a screenshot file path."""
@@ -89,7 +84,7 @@ class MeetingLogger:
         """Return all log entries as a list of dicts."""
         if not self._log_path.exists():
             return []
-        with open(self._log_path, "r") as f:
+        with open(self._log_path) as f:
             fcntl.flock(f, fcntl.LOCK_SH)
             try:
                 return json.load(f)
@@ -103,7 +98,7 @@ class MeetingLogger:
     def _maybe_rotate(self) -> None:
         """Archive the current log if it exceeds the session limit."""
         try:
-            with open(self._log_path, "r") as f:
+            with open(self._log_path) as f:
                 fcntl.flock(f, fcntl.LOCK_SH)
                 try:
                     data: list[dict] = json.load(f)
@@ -113,8 +108,7 @@ class MeetingLogger:
             return  # corrupt or missing — start fresh
 
         session_ended = [
-            e for e in data
-            if e.get("type") == "system" and e.get("content") == "Session ended"
+            e for e in data if e.get("type") == "system" and e.get("content") == "Session ended"
         ]
         if len(session_ended) < self._max_sessions:
             return
@@ -154,14 +148,25 @@ class MeetingLogger:
             "content": content,
             "metadata": metadata,
         }
-        with open(self._log_path, "r+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                f.seek(0)
-                data: list[dict] = json.load(f)
-                data.append(entry)
-                f.seek(0)
-                f.truncate()
-                json.dump(data, f, indent=2)
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        try:
+            with open(self._log_path, "r+") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                try:
+                    f.seek(0)
+                    try:
+                        data: list[dict] = json.load(f)
+                        if not isinstance(data, list):
+                            data = []
+                    except json.JSONDecodeError:
+                        # Corrupt log — don't lose the new entry; start fresh.
+                        logger.warning("Log file was corrupt; reinitialising.")
+                        data = []
+                    data.append(entry)
+                    f.seek(0)
+                    f.truncate()
+                    json.dump(data, f, indent=2)
+                finally:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+        except OSError as exc:
+            # Disk full, read-only fs, etc. Logging must never crash the app.
+            logger.error("Failed to write log entry (%s): %s", entry_type, exc)

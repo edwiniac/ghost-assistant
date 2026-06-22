@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Implementation Status
 
-All 6 phases complete (180 tests). Production-grade with platform auto-detection, three-layer screen-capture defense, streaming AI, and multi-provider support.
+All 6 phases complete (204 tests). Production-grade with platform auto-detection, three-layer screen-capture defense, streaming AI, and multi-provider support. Packaged via `pyproject.toml` (`pip install -e ".[dev]"`); CI enforces ruff lint+format, mypy, a Python 3.10–3.12 test matrix with coverage, and a pip-audit security scan. A `--demo` flag runs the full overlay with a scripted meeting and canned AI output (no keys/audio) for showcasing.
 
 ## Commands
 
@@ -68,7 +68,8 @@ ORCHESTRATOR (src/main.py)
 - **Audio:** Auto-detects backend at init: PulseAudio (``pactl get-default-sink`` + ``.monitor`` + ``ffmpeg -f pulse``), PulseAudio-on-PipeWire (same ffmpeg path), or native PipeWire (``pw-cat --record``). Falls back to PulseAudio when PipeWire capture fails.
 - **Screenshots:** ``maim`` only (X11). ``grim``/``slurp`` are Wayland-only and must not be used. Fallback order: ``maim`` → ``scrot`` → ``import``.
 - **Window stealth:** ``Qt.WindowType.Tool`` is mandatory to keep the window off taskbar/Alt-Tab. Must also set ``WA_ShowWithoutActivating`` and ``FocusPolicy.NoFocus``.
-- **Screen-capture defense:** Three layers — ``ghost_shield.so`` (LD_PRELOAD X11 interception, works on any GPU), ``_NET_WM_BYPASS_COMPOSITOR`` (hardware overlay, discrete GPU only), and auto-hide on screen-share detection (5 signal types).
+- **Screen-capture defense:** Three layers — ``ghost_shield.so`` (LD_PRELOAD X11 interception, works on any GPU), ``_NET_WM_BYPASS_COMPOSITOR`` (hardware overlay, discrete GPU only), and auto-hide on screen-share detection (5 signal types). The compositor bypass is re-asserted on a 5 s timer so hardware-overlay stealth survives compositor restarts/remaps.
+- **Capture bounds are device pixels:** ``/tmp/.ghost-bounds`` (read by ``ghost_shield.so``) must be written in **physical** pixels. ``GhostWindow._write_bounds`` multiplies Qt's logical geometry by the display's ``devicePixelRatio`` and rounds the size outward — without this the blanked rectangle misaligns on HiDPI/scaled GPU desktops and the overlay leaks into captures.
 - **Hotkeys:** ``pynput`` (userspace X11). The ``keyboard`` library requires root and must not be used.
 - **Config:** All API keys come from ``config.yaml`` — never hardcoded. ``config.yaml`` is git-ignored.
 
@@ -79,6 +80,7 @@ ORCHESTRATOR (src/main.py)
 | `Ctrl+Shift+S` | Region screenshot → AI |
 | `Ctrl+Shift+F` | Force-flush audio buffer |
 | `Ctrl+Shift+H` | Toggle window visibility |
+| `Ctrl+Shift+X` | Panic hide — force-hide + clear capture bounds |
 | `Ctrl+Shift+Q` | Graceful quit |
 
 ## Config Structure (`config.yaml`)

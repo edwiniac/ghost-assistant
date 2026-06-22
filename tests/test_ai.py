@@ -6,16 +6,14 @@ Run with: python -m pytest tests/test_ai.py -v
 """
 
 import asyncio
-import os
-import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # Shared test config fixture
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def config():
@@ -38,16 +36,18 @@ def run(coro):
 # Provider instantiation
 # ---------------------------------------------------------------------------
 
-class TestProviderInstantiation:
 
+class TestProviderInstantiation:
     def test_openai_provider_instantiation(self):
         from src.ai_brain import OpenAIProvider
+
         with patch("src.ai_brain.openai.AsyncOpenAI"):
             p = OpenAIProvider(api_key="fake", model="gpt-4o")
             assert p._model == "gpt-4o"
 
     def test_gemini_provider_instantiation(self):
         from src.ai_brain import GeminiProvider
+
         with patch("src.ai_brain.GeminiProvider.__init__", return_value=None):
             p = GeminiProvider.__new__(GeminiProvider)
             p._api_key = "fake"
@@ -56,12 +56,14 @@ class TestProviderInstantiation:
 
     def test_claude_provider_instantiation(self):
         from src.ai_brain import ClaudeProvider
+
         with patch("src.ai_brain.anthropic.AsyncAnthropic"):
             p = ClaudeProvider(api_key="fake", model="claude-sonnet-4-20250514")
             assert p._model == "claude-sonnet-4-20250514"
 
     def test_unknown_provider_raises(self, config):
         from src.ai_brain import AIBrain
+
         config["ai"]["provider"] = "unknown"
         with patch("src.ai_brain.openai.AsyncOpenAI"):
             with pytest.raises(ValueError, match="Unknown provider"):
@@ -69,19 +71,103 @@ class TestProviderInstantiation:
 
 
 # ---------------------------------------------------------------------------
+# Streaming (regression: Claude streaming must use async with / async for)
+# ---------------------------------------------------------------------------
+
+
+class _FakeClaudeStream:
+    """Async context manager mimicking AsyncAnthropic.messages.stream()."""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    @property
+    def text_stream(self):
+        async def _gen():
+            for c in self._chunks:
+                yield c
+
+        return _gen()
+
+
+class TestStreaming:
+    def test_claude_stream_uses_async_protocol(self):
+        from src.ai_brain import ClaudeProvider
+
+        with patch("src.ai_brain.anthropic.AsyncAnthropic") as mock_cls:
+            client = MagicMock()
+            client.messages.stream = MagicMock(
+                return_value=_FakeClaudeStream(["Hello", " ", "world"])
+            )
+            mock_cls.return_value = client
+            provider = ClaudeProvider(api_key="fake", model="claude-sonnet-4")
+
+            received: list[str] = []
+            messages = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ]
+            result = run(provider.generate_stream(messages, None, received.append))
+
+        assert result == "Hello world"
+        assert received == ["Hello", " ", "world"]
+
+    def test_openai_stream_collects_deltas(self):
+        from src.ai_brain import OpenAIProvider
+
+        async def _fake_stream(*args, **kwargs):
+            class _Delta:
+                def __init__(self, content):
+                    self.content = content
+
+            class _Choice:
+                def __init__(self, content):
+                    self.delta = _Delta(content)
+
+            class _Chunk:
+                def __init__(self, content):
+                    self.choices = [_Choice(content)]
+
+            for piece in ["foo", "bar"]:
+                yield _Chunk(piece)
+
+        with patch("src.ai_brain.openai.AsyncOpenAI") as mock_cls:
+            client = MagicMock()
+            client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+            mock_cls.return_value = client
+            provider = OpenAIProvider(api_key="fake", model="gpt-4o")
+
+            received: list[str] = []
+            result = run(
+                provider.generate_stream([{"role": "user", "content": "hi"}], None, received.append)
+            )
+
+        assert result == "foobar"
+        assert received == ["foo", "bar"]
+
+
+# ---------------------------------------------------------------------------
 # AIBrain construction + provider selection
 # ---------------------------------------------------------------------------
 
-class TestAIBrainConstruction:
 
+class TestAIBrainConstruction:
     def test_brain_builds_openai_provider_by_default(self, config):
         from src.ai_brain import AIBrain, OpenAIProvider
+
         with patch("src.ai_brain.openai.AsyncOpenAI"):
             brain = AIBrain(config)
             assert isinstance(brain._provider, OpenAIProvider)
 
     def test_brain_builds_claude_provider(self, config):
         from src.ai_brain import AIBrain, ClaudeProvider
+
         config["ai"]["provider"] = "claude"
         with patch("src.ai_brain.anthropic.AsyncAnthropic"):
             brain = AIBrain(config)
@@ -92,10 +178,11 @@ class TestAIBrainConstruction:
 # Transcript truncation
 # ---------------------------------------------------------------------------
 
-class TestTranscriptTruncation:
 
+class TestTranscriptTruncation:
     def test_transcript_over_3000_words_is_truncated(self, config):
         from src.ai_brain import AIBrain
+
         long_transcript = " ".join(["word"] * 4000)
 
         captured_messages = []
@@ -115,6 +202,7 @@ class TestTranscriptTruncation:
 
     def test_short_transcript_not_truncated(self, config):
         from src.ai_brain import AIBrain
+
         short_transcript = "hello world"
 
         captured_messages = []
@@ -136,10 +224,11 @@ class TestTranscriptTruncation:
 # Context loading
 # ---------------------------------------------------------------------------
 
-class TestContextLoading:
 
+class TestContextLoading:
     def test_load_context_reads_file(self, config, tmp_path):
         from src.ai_brain import AIBrain
+
         ctx_file = tmp_path / "context.md"
         ctx_file.write_text("# SOP\nDo X then Y.")
 
@@ -151,6 +240,7 @@ class TestContextLoading:
 
     def test_load_context_truncates_at_4000_chars(self, config, tmp_path):
         from src.ai_brain import AIBrain
+
         ctx_file = tmp_path / "big_context.txt"
         ctx_file.write_text("x" * 5000)
 
@@ -161,6 +251,7 @@ class TestContextLoading:
 
     def test_context_injected_into_system_message(self, config, tmp_path):
         from src.ai_brain import AIBrain
+
         ctx_file = tmp_path / "ctx.md"
         ctx_file.write_text("Important SOP notes here.")
 
@@ -184,12 +275,15 @@ class TestContextLoading:
 # switch_provider
 # ---------------------------------------------------------------------------
 
-class TestSwitchProvider:
 
+class TestSwitchProvider:
     def test_switch_to_claude(self, config):
         from src.ai_brain import AIBrain, ClaudeProvider
-        with patch("src.ai_brain.openai.AsyncOpenAI"), \
-             patch("src.ai_brain.anthropic.AsyncAnthropic"):
+
+        with (
+            patch("src.ai_brain.openai.AsyncOpenAI"),
+            patch("src.ai_brain.anthropic.AsyncAnthropic"),
+        ):
             brain = AIBrain(config)
             brain.switch_provider("claude")
             assert isinstance(brain._provider, ClaudeProvider)
@@ -197,9 +291,12 @@ class TestSwitchProvider:
 
     def test_switch_back_to_openai(self, config):
         from src.ai_brain import AIBrain, OpenAIProvider
+
         config["ai"]["provider"] = "claude"
-        with patch("src.ai_brain.anthropic.AsyncAnthropic"), \
-             patch("src.ai_brain.openai.AsyncOpenAI"):
+        with (
+            patch("src.ai_brain.anthropic.AsyncAnthropic"),
+            patch("src.ai_brain.openai.AsyncOpenAI"),
+        ):
             brain = AIBrain(config)
             brain.switch_provider("openai")
             assert isinstance(brain._provider, OpenAIProvider)
@@ -209,16 +306,18 @@ class TestSwitchProvider:
 # Error handling
 # ---------------------------------------------------------------------------
 
-class TestErrorHandling:
 
+class TestErrorHandling:
     def test_api_failure_returns_error_string(self, config):
         from src.ai_brain import AIBrain
 
         async def failing_generate(messages, image_b64=None):
             raise RuntimeError("connection refused")
 
-        with patch("src.ai_brain.openai.AsyncOpenAI"), \
-             patch("src.ai_brain.asyncio.sleep", new_callable=AsyncMock):
+        with (
+            patch("src.ai_brain.openai.AsyncOpenAI"),
+            patch("src.ai_brain.asyncio.sleep", new_callable=AsyncMock),
+        ):
             brain = AIBrain(config)
             brain._provider.generate = failing_generate
             result = run(brain.get_suggestions("hello"))
@@ -233,8 +332,10 @@ class TestErrorHandling:
             raise Exception("timeout")
 
         config["ai"]["provider"] = "claude"
-        with patch("src.ai_brain.anthropic.AsyncAnthropic"), \
-             patch("src.ai_brain.asyncio.sleep", new_callable=AsyncMock):
+        with (
+            patch("src.ai_brain.anthropic.AsyncAnthropic"),
+            patch("src.ai_brain.asyncio.sleep", new_callable=AsyncMock),
+        ):
             brain = AIBrain(config)
             brain._provider.generate = failing_generate
             result = run(brain.get_suggestions("hello"))
@@ -255,15 +356,42 @@ class TestErrorHandling:
         assert "Point 1" in result
         assert "Point 2" in result
 
+    def test_auth_error_fails_fast_without_retry(self, config):
+        import openai as openai_mod
+
+        from src.ai_brain import AIBrain
+
+        calls = {"n": 0}
+
+        async def auth_failing_generate(messages, image_b64=None):
+            calls["n"] += 1
+            # openai's AuthenticationError requires response/body; build minimally.
+            raise openai_mod.AuthenticationError(
+                "invalid key", response=MagicMock(status_code=401), body=None
+            )
+
+        sleep_mock = AsyncMock()
+        with (
+            patch("src.ai_brain.openai.AsyncOpenAI"),
+            patch("src.ai_brain.asyncio.sleep", sleep_mock),
+        ):
+            brain = AIBrain(config)
+            brain._provider.generate = auth_failing_generate
+            result = run(brain.get_suggestions("hello"))
+
+        assert result.startswith("[AI Error:")
+        assert calls["n"] == 1  # no retry attempted
+        sleep_mock.assert_not_called()  # never entered the retry backoff
+
 
 # ---------------------------------------------------------------------------
 # System prompt
 # ---------------------------------------------------------------------------
 
-class TestSystemPrompt:
 
+class TestSystemPrompt:
     def test_system_prompt_in_messages(self, config):
-        from src.ai_brain import AIBrain, SYSTEM_PROMPT
+        from src.ai_brain import AIBrain
 
         captured_messages = []
 

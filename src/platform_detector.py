@@ -13,7 +13,6 @@ import subprocess
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +21,10 @@ logger = logging.getLogger(__name__)
 # Enums
 # ---------------------------------------------------------------------------
 
+
 class AudioBackend(Enum):
     """Detected audio subsystem."""
+
     PULSEAUDIO = "pulseaudio"
     PIPEWIRE = "pipewire"
     PULSEAUDIO_ON_PIPEWIRE = "pulseaudio-on-pipewire"
@@ -33,6 +34,7 @@ class AudioBackend(Enum):
 
 class DisplayServer(Enum):
     """Detected display server protocol."""
+
     X11 = "x11"
     WAYLAND = "wayland"
     UNKNOWN = "unknown"
@@ -40,6 +42,7 @@ class DisplayServer(Enum):
 
 class GpuType(Enum):
     """GPU classification for stealth strategy selection."""
+
     INTEGRATED = "integrated"
     DISCRETE = "discrete"
     HYBRID = "hybrid"
@@ -50,26 +53,27 @@ class GpuType(Enum):
 # PlatformInfo dataclass
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class PlatformInfo:
     """Snapshot of the host platform capabilities detected at startup."""
 
     # Operating system
-    os_id: str = "unknown"                # e.g. "ubuntu", "linuxmint", "debian"
-    os_name: str = "Unknown Linux"        # e.g. "Ubuntu 22.04.5 LTS"
-    os_version: str = ""                  # e.g. "22.04"
+    os_id: str = "unknown"  # e.g. "ubuntu", "linuxmint", "debian"
+    os_name: str = "Unknown Linux"  # e.g. "Ubuntu 22.04.5 LTS"
+    os_version: str = ""  # e.g. "22.04"
 
     # Display
     display_server: DisplayServer = DisplayServer.UNKNOWN
 
     # Audio
     audio_backend: AudioBackend = AudioBackend.UNKNOWN
-    audio_backend_details: str = ""       # Human-readable extra info
+    audio_backend_details: str = ""  # Human-readable extra info
 
     # GPU
     gpu_type: GpuType = GpuType.UNKNOWN
-    gpu_vendor: str = ""                  # "nvidia", "amd", "intel", etc.
-    gpu_model: str = ""                   # Human-readable model string
+    gpu_vendor: str = ""  # "nvidia", "amd", "intel", etc.
+    gpu_model: str = ""  # Human-readable model string
 
     # Tool availability
     available_screenshot_tools: list[str] = field(default_factory=list)
@@ -93,6 +97,7 @@ class PlatformInfo:
 # Detector
 # ---------------------------------------------------------------------------
 
+
 class PlatformDetector:
     """Detect and cache platform information at startup.
 
@@ -105,18 +110,26 @@ class PlatformDetector:
 
     # Screenshot tools to probe for (X11 first, then Wayland)
     _SCREENSHOT_CANDIDATES: list[str] = [
-        "maim", "scrot", "import",          # X11
-        "grim", "slurp", "spectacle",       # Wayland / KDE
-        "gnome-screenshot", "flameshot",    # DE-agnostic
+        "maim",
+        "scrot",
+        "import",  # X11
+        "grim",
+        "slurp",
+        "spectacle",  # Wayland / KDE
+        "gnome-screenshot",
+        "flameshot",  # DE-agnostic
     ]
 
     # General utilities to probe for
     _UTILITY_CANDIDATES: list[str] = [
-        "xprop", "wmctrl", "xdotool",       # X11 window management
-        "xrandr",                            # X11 display info
-        "wlr-randr",                         # Wayland display info
-        "notify-send", "zenity",             # Desktop notifications / dialogs
-        "dbus-send",                         # D-Bus messaging
+        "xprop",
+        "wmctrl",
+        "xdotool",  # X11 window management
+        "xrandr",  # X11 display info
+        "wlr-randr",  # Wayland display info
+        "notify-send",
+        "zenity",  # Desktop notifications / dialogs
+        "dbus-send",  # D-Bus messaging
     ]
 
     # ------------------------------------------------------------------
@@ -144,12 +157,9 @@ class PlatformDetector:
         info.gpu_type, info.gpu_vendor, info.gpu_model = self._detect_gpu()
 
         # Tool availability
-        info.available_screenshot_tools = self._probe_tools(
-            self._SCREENSHOT_CANDIDATES
-        )
+        info.available_screenshot_tools = self._probe_tools(self._SCREENSHOT_CANDIDATES)
         info.missing_screenshot_tools = [
-            t for t in self._SCREENSHOT_CANDIDATES
-            if t not in info.available_screenshot_tools
+            t for t in self._SCREENSHOT_CANDIDATES if t not in info.available_screenshot_tools
         ]
         info.available_utilities = self._probe_tools(self._UTILITY_CANDIDATES)
 
@@ -281,9 +291,9 @@ class PlatformDetector:
         if result is None:
             return GpuType.UNKNOWN, "", ""
 
-        stdout = result.stdout.lower()
         gpu_lines = [
-            line.strip() for line in result.stdout.splitlines()
+            line.strip()
+            for line in result.stdout.splitlines()
             if any(tag in line.lower() for tag in ("vga", "3d", "display"))
         ]
 
@@ -298,10 +308,17 @@ class PlatformDetector:
         if not vendor:
             for line in gpu_lines:
                 low = line.lower()
-                if ("amd " in low or "amd/" in low or "amd\t" in low
-                        or low.endswith("amd") or "radeon" in low
-                        or "ati technologies" in low or "ati mobility" in low
-                        or "ati rage" in low or "advanced micro devices" in low):
+                if (
+                    "amd " in low
+                    or "amd/" in low
+                    or "amd\t" in low
+                    or low.endswith("amd")
+                    or "radeon" in low
+                    or "ati technologies" in low
+                    or "ati mobility" in low
+                    or "ati rage" in low
+                    or "advanced micro devices" in low
+                ):
                     vendor = "amd"
                     break
         if not vendor:
@@ -318,20 +335,21 @@ class PlatformDetector:
         def _is_amd_apu(line: str) -> bool:
             """AMD integrated (APU) — AMD without discrete GPU marker."""
             low = line.lower()
-            return ("amd " in low or "amd/" in low or low.endswith("amd")
-                    or "amd ryzen" in low or "amd a-series" in low
-                    or "amd e-series" in low) and "radeon" not in low
+            return (
+                "amd " in low
+                or "amd/" in low
+                or low.endswith("amd")
+                or "amd ryzen" in low
+                or "amd a-series" in low
+                or "amd e-series" in low
+            ) and "radeon" not in low
 
         def _is_amd_discrete(line: str) -> bool:
             """AMD discrete — Radeon card."""
             return "radeon" in line.lower()
 
-        has_integrated = any(
-            "intel" in l.lower() or _is_amd_apu(l) for l in gpu_lines
-        )
-        has_discrete = any(
-            "nvidia" in l.lower() or _is_amd_discrete(l) for l in gpu_lines
-        )
+        has_integrated = any("intel" in ln.lower() or _is_amd_apu(ln) for ln in gpu_lines)
+        has_discrete = any("nvidia" in ln.lower() or _is_amd_discrete(ln) for ln in gpu_lines)
 
         # Check for hybrid (Optimus / AMD switchable)
         if has_integrated and has_discrete:
@@ -374,7 +392,7 @@ class PlatformDetector:
         cmd: list[str],
         check: bool = False,
         timeout: float = 5.0,
-    ) -> Optional[subprocess.CompletedProcess]:
+    ) -> subprocess.CompletedProcess | None:
         """Run a command and return the CompletedProcess, or None on failure."""
         try:
             return subprocess.run(
@@ -389,7 +407,7 @@ class PlatformDetector:
             return None
 
     @staticmethod
-    def _run_quiet(cmd: list[str], timeout: float = 3.0) -> Optional[str]:
+    def _run_quiet(cmd: list[str], timeout: float = 3.0) -> str | None:
         """Run a command and return stripped stdout, or None on failure."""
         try:
             result = subprocess.run(
@@ -407,8 +425,8 @@ class PlatformDetector:
 # Module-level convenience
 # ---------------------------------------------------------------------------
 
-_detector: Optional[PlatformDetector] = None
-_cached_info: Optional[PlatformInfo] = None
+_detector: PlatformDetector | None = None
+_cached_info: PlatformInfo | None = None
 
 
 def get_platform_info() -> PlatformInfo:
