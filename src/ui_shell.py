@@ -584,8 +584,8 @@ class _ScreenShareMonitor(QThread):
 class _ChatInput(QLineEdit):
     submit_pressed = pyqtSignal()
 
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+    def keyPressEvent(self, event: QKeyEvent | None) -> None:
+        if event is not None and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.submit_pressed.emit()
         else:
             super().keyPressEvent(event)
@@ -830,7 +830,10 @@ class GhostWindow(QMainWindow):
         self._panic_sig.connect(self._do_panic)
 
     def _position_on_right(self) -> None:
-        screen = QApplication.primaryScreen().availableGeometry()
+        primary = QApplication.primaryScreen()
+        if primary is None:  # no screen (e.g. headless) — leave default position
+            return
+        screen = primary.availableGeometry()
         x = screen.width() - self.width() - 10
         y = (screen.height() - self.height()) // 2
         self.move(x, y)
@@ -1044,7 +1047,8 @@ class GhostWindow(QMainWindow):
 
     def _scroll_to_bottom(self) -> None:
         sb = self._chat_view.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     # ------------------------------------------------------------------
     # Drag

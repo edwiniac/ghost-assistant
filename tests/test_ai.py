@@ -71,6 +71,88 @@ class TestProviderInstantiation:
 
 
 # ---------------------------------------------------------------------------
+# Streaming (regression: Claude streaming must use async with / async for)
+# ---------------------------------------------------------------------------
+
+
+class _FakeClaudeStream:
+    """Async context manager mimicking AsyncAnthropic.messages.stream()."""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    @property
+    def text_stream(self):
+        async def _gen():
+            for c in self._chunks:
+                yield c
+
+        return _gen()
+
+
+class TestStreaming:
+    def test_claude_stream_uses_async_protocol(self):
+        from src.ai_brain import ClaudeProvider
+
+        with patch("src.ai_brain.anthropic.AsyncAnthropic") as mock_cls:
+            client = MagicMock()
+            client.messages.stream = MagicMock(
+                return_value=_FakeClaudeStream(["Hello", " ", "world"])
+            )
+            mock_cls.return_value = client
+            provider = ClaudeProvider(api_key="fake", model="claude-sonnet-4")
+
+            received: list[str] = []
+            messages = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+            ]
+            result = run(provider.generate_stream(messages, None, received.append))
+
+        assert result == "Hello world"
+        assert received == ["Hello", " ", "world"]
+
+    def test_openai_stream_collects_deltas(self):
+        from src.ai_brain import OpenAIProvider
+
+        async def _fake_stream(*args, **kwargs):
+            class _Delta:
+                def __init__(self, content):
+                    self.content = content
+
+            class _Choice:
+                def __init__(self, content):
+                    self.delta = _Delta(content)
+
+            class _Chunk:
+                def __init__(self, content):
+                    self.choices = [_Choice(content)]
+
+            for piece in ["foo", "bar"]:
+                yield _Chunk(piece)
+
+        with patch("src.ai_brain.openai.AsyncOpenAI") as mock_cls:
+            client = MagicMock()
+            client.chat.completions.create = AsyncMock(return_value=_fake_stream())
+            mock_cls.return_value = client
+            provider = OpenAIProvider(api_key="fake", model="gpt-4o")
+
+            received: list[str] = []
+            result = run(
+                provider.generate_stream([{"role": "user", "content": "hi"}], None, received.append)
+            )
+
+        assert result == "foobar"
+        assert received == ["foo", "bar"]
+
+
+# ---------------------------------------------------------------------------
 # AIBrain construction + provider selection
 # ---------------------------------------------------------------------------
 

@@ -160,13 +160,13 @@ class VisionCapture:
         written, so a corrupt capture degrades gracefully instead of crashing.
         """
         try:
-            img = Image.open(filepath)
+            img: Image.Image = Image.open(filepath)
             w, h = img.size
 
             if w > self._max_dimension or h > 1080:
                 ratio = min(self._max_dimension / w, 1080 / h)
                 new_size = (int(w * ratio), int(h * ratio))
-                img = img.resize(new_size, Image.LANCZOS)
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
                 img.save(filepath, "PNG")
 
             buf = io.BytesIO()

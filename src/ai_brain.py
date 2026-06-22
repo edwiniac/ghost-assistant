@@ -299,14 +299,16 @@ class ClaudeProvider(LLMProvider):
         """Stream completions via the Claude streaming API."""
         system_text, user_content = self._build_request(messages, image_b64)
         collected: list[str] = []
-        with self._client.messages.stream(
+        # AsyncAnthropic.messages.stream() is an async context manager whose
+        # text_stream is an async iterator — must use `async with` / `async for`.
+        async with self._client.messages.stream(
             model=self._model,
             max_tokens=1024,
             system=system_text,
             messages=user_content,
             timeout=60,
         ) as stream:
-            for text in stream.text_stream:
+            async for text in stream.text_stream:
                 collected.append(text)
                 if on_chunk:
                     on_chunk(text)

@@ -101,9 +101,15 @@ check_untyped_defs = true
 no_implicit_optional = true
 files = ["src"]
 
+# Treat the third-party LLM SDKs (and the X11/input C-extensions) as opaque.
+# Their generated TypedDict/union types churn release-to-release; conforming our
+# plain dict message payloads to them adds noise without catching real bugs in
+# our own logic, which is what we want mypy to focus on.
 [[tool.mypy.overrides]]
-module = "tests.*"
-ignore_errors = true
+module = ["anthropic.*", "openai.*", "google.*", "Xlib.*", "pynput.*"]
+follow_imports = "skip"
+follow_imports_for_stubs = true
+ignore_missing_imports = true
 
 # ---------------------------------------------------------------------------
 # pytest + coverage

@@ -36,7 +36,7 @@ jobs:
         run: ruff format --check src/ tests/
 
       - name: mypy
-        run: mypy src/
+        run: python -m mypy src/
 
   # ---------------------------------------------------------------------------
   # Test matrix across supported Python versions
