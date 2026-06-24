@@ -10,11 +10,17 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def is_macos() -> bool:
+    """Return True when running on macOS (Darwin)."""
+    return sys.platform == "darwin"
 
 
 # ---------------------------------------------------------------------------
@@ -29,6 +35,7 @@ class AudioBackend(Enum):
     PIPEWIRE = "pipewire"
     PULSEAUDIO_ON_PIPEWIRE = "pulseaudio-on-pipewire"
     ALSA_ONLY = "alsa-only"
+    COREAUDIO = "coreaudio"  # macOS — capture via ffmpeg avfoundation (BlackHole)
     UNKNOWN = "unknown"
 
 
@@ -37,6 +44,7 @@ class DisplayServer(Enum):
 
     X11 = "x11"
     WAYLAND = "wayland"
+    QUARTZ = "quartz"  # macOS native windowing (Cocoa/Quartz)
     UNKNOWN = "unknown"
 
 
@@ -118,6 +126,7 @@ class PlatformDetector:
         "spectacle",  # Wayland / KDE
         "gnome-screenshot",
         "flameshot",  # DE-agnostic
+        "screencapture",  # macOS built-in
     ]
 
     # General utilities to probe for
@@ -171,7 +180,11 @@ class PlatformDetector:
     # ------------------------------------------------------------------
 
     def _detect_os(self, info: PlatformInfo) -> None:
-        """Parse /etc/os-release to populate OS fields."""
+        """Populate OS fields from /etc/os-release (Linux) or sw_vers (macOS)."""
+        if is_macos():
+            self._detect_os_macos(info)
+            return
+
         os_release = Path("/etc/os-release")
         if not os_release.exists():
             logger.warning("/etc/os-release not found — cannot identify OS.")
@@ -197,12 +210,23 @@ class PlatformDetector:
         info.os_name = fields.get("PRETTY_NAME", fields.get("NAME", "Unknown Linux"))
         info.os_version = fields.get("VERSION_ID", "")
 
+    def _detect_os_macos(self, info: PlatformInfo) -> None:
+        """Populate OS fields on macOS via the ``sw_vers`` tool."""
+        info.os_id = "macos"
+        product = self._run_quiet(["sw_vers", "-productName"]) or "macOS"
+        version = self._run_quiet(["sw_vers", "-productVersion"]) or ""
+        info.os_version = version
+        info.os_name = f"{product} {version}".strip()
+
     # ------------------------------------------------------------------
     # Display server detection
     # ------------------------------------------------------------------
 
     def _detect_display_server(self) -> DisplayServer:
-        """Detect X11 vs Wayland via environment variables."""
+        """Detect the native windowing system (Quartz on macOS, X11/Wayland on Linux)."""
+        if is_macos():
+            return DisplayServer.QUARTZ
+
         session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
         if session_type == "wayland":
             return DisplayServer.WAYLAND
@@ -231,6 +255,9 @@ class PlatformDetector:
         3. Check for pure PulseAudio
         4. Fall back to ALSA-only
         """
+        if is_macos():
+            return self._detect_audio_backend_macos()
+
         is_pipewire_native = False
         pulse_on_pipewire = False
         pulse_running = False
@@ -277,6 +304,24 @@ class PlatformDetector:
 
         return AudioBackend.UNKNOWN, "No audio subsystem detected"
 
+    def _detect_audio_backend_macos(self) -> tuple[AudioBackend, str]:
+        """macOS uses Core Audio; we capture system output via an ffmpeg
+        avfoundation loopback device (BlackHole). Report whether such a
+        device is present so the user gets an actionable hint at startup.
+        """
+        devices = list_avfoundation_audio_devices()
+        loopback = find_loopback_audio_device(devices)
+        if loopback is not None:
+            idx, name = loopback
+            return (
+                AudioBackend.COREAUDIO,
+                f"Core Audio via ffmpeg avfoundation (loopback device '{name}' at index {idx})",
+            )
+        return (
+            AudioBackend.COREAUDIO,
+            "Core Audio — no loopback device found; install BlackHole to capture system audio",
+        )
+
     # ------------------------------------------------------------------
     # GPU detection
     # ------------------------------------------------------------------
@@ -287,6 +332,9 @@ class PlatformDetector:
         Uses ``lspci`` for enumeration and ``glxinfo`` / ``vulkaninfo``
         for active renderer information.
         """
+        if is_macos():
+            return self._detect_gpu_macos()
+
         result = self._run(["lspci"], check=False)
         if result is None:
             return GpuType.UNKNOWN, "", ""
@@ -371,6 +419,57 @@ class PlatformDetector:
 
         return gpu_type, vendor, model
 
+    def _detect_gpu_macos(self) -> tuple[GpuType, str, str]:
+        """Detect the GPU on macOS via ``system_profiler``.
+
+        Apple Silicon and Intel-with-Iris machines are integrated; the GPU
+        type only influenced the Linux compositor-bypass path (unused on
+        macOS), so a best-effort classification is sufficient.
+        """
+        result = self._run(["system_profiler", "SPDisplaysDataType"], check=False)
+        if result is None or result.returncode != 0:
+            return GpuType.UNKNOWN, "", ""
+
+        model = ""
+        vendor = "unknown"
+        for line in result.stdout.splitlines():
+            stripped = line.strip()
+            low = stripped.lower()
+            if low.startswith("chipset model:"):
+                model = stripped.split(":", 1)[1].strip()
+            elif low.startswith("vendor:"):
+                raw = stripped.split(":", 1)[1].strip().lower()
+                if "apple" in raw:
+                    vendor = "apple"
+                elif "intel" in raw:
+                    vendor = "intel"
+                elif "amd" in raw or "ati" in raw:
+                    vendor = "amd"
+                elif "nvidia" in raw:
+                    vendor = "nvidia"
+
+        if vendor == "unknown" and model:
+            low_model = model.lower()
+            if "apple" in low_model:
+                vendor = "apple"
+            elif "intel" in low_model:
+                vendor = "intel"
+            elif "radeon" in low_model or "amd" in low_model:
+                vendor = "amd"
+            elif "nvidia" in low_model:
+                vendor = "nvidia"
+
+        # Apple Silicon and Intel iGPUs are integrated; discrete AMD/NVIDIA
+        # cards (older Intel Macs) are the exception.
+        if vendor in ("apple", "intel"):
+            gpu_type = GpuType.INTEGRATED
+        elif vendor in ("amd", "nvidia"):
+            gpu_type = GpuType.DISCRETE
+        else:
+            gpu_type = GpuType.UNKNOWN
+
+        return gpu_type, vendor, model
+
     # ------------------------------------------------------------------
     # Tool probing
     # ------------------------------------------------------------------
@@ -419,6 +518,80 @@ class PlatformDetector:
             return result.stdout.strip() if result.returncode == 0 else None
         except Exception:
             return None
+
+
+# ---------------------------------------------------------------------------
+# macOS avfoundation helpers
+# ---------------------------------------------------------------------------
+
+# Names that indicate a system-audio loopback device (case-insensitive).
+_LOOPBACK_DEVICE_HINTS: tuple[str, ...] = ("blackhole", "loopback", "soundflower")
+
+
+def list_avfoundation_audio_devices() -> list[tuple[int, str]]:
+    """Enumerate ffmpeg avfoundation audio input devices on macOS.
+
+    Returns a list of ``(index, name)`` tuples. ``ffmpeg`` prints the device
+    listing to stderr and exits non-zero (because no real input was given),
+    which is expected and not an error.
+    """
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        logger.debug("avfoundation device listing failed: %s", e)
+        return []
+
+    return _parse_avfoundation_audio_devices(result.stderr)
+
+
+def _parse_avfoundation_audio_devices(stderr: str) -> list[tuple[int, str]]:
+    """Parse the audio section of ``ffmpeg -list_devices`` stderr output."""
+    devices: list[tuple[int, str]] = []
+    in_audio_section = False
+    for line in stderr.splitlines():
+        low = line.lower()
+        if "avfoundation audio devices" in low:
+            in_audio_section = True
+            continue
+        if "avfoundation video devices" in low:
+            in_audio_section = False
+            continue
+        if not in_audio_section:
+            continue
+        # Lines look like: "[AVFoundation indev @ 0x..] [1] BlackHole 2ch"
+        marker = line.find("] [")
+        if marker == -1:
+            continue
+        rest = line[marker + 2 :]  # starts at "[<idx>] <name>"
+        if not rest.startswith("[") or "]" not in rest:
+            continue
+        idx_str, _, name = rest[1:].partition("]")
+        try:
+            idx = int(idx_str.strip())
+        except ValueError:
+            continue
+        devices.append((idx, name.strip()))
+    return devices
+
+
+def find_loopback_audio_device(
+    devices: list[tuple[int, str]] | None = None,
+) -> tuple[int, str] | None:
+    """Return the first avfoundation audio device that looks like a loopback
+    (BlackHole/Loopback/Soundflower), or None if none is present.
+    """
+    if devices is None:
+        devices = list_avfoundation_audio_devices()
+    for idx, name in devices:
+        low = name.lower()
+        if any(hint in low for hint in _LOOPBACK_DEVICE_HINTS):
+            return idx, name
+    return None
 
 
 # ---------------------------------------------------------------------------

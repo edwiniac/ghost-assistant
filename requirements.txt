@@ -7,4 +7,7 @@ google-genai>=1.0.0,<2.0.0
 anthropic>=0.30.0,<1.0.0
 pyyaml>=6.0,<7.0
 pynput>=1.7.6,<2.0.0
-python-xlib>=0.33,<1.0
+# X11 bindings — Linux only.
+python-xlib>=0.33,<1.0; sys_platform == "linux"
+# macOS native bindings — window sharing-type exclusion (AppKit + objc).
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"

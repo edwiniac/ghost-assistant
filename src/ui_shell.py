@@ -59,6 +59,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
+from .platform_detector import is_macos
+
 if TYPE_CHECKING:
     from src.shield_manager import ShieldManager
 
@@ -454,6 +456,11 @@ class _ScreenShareMonitor(QThread):
     # ------------------------------------------------------------------
 
     def _detect(self) -> bool:
+        if is_macos():
+            # On macOS the window is natively excluded from capture via its
+            # sharing type; this monitor is a secondary backup that scans for
+            # active screen-recording/sharing activity.
+            return self._check_macos_capture()
         return (
             self._xgetimage.capturing  # F: XRecord (O(1), no subprocess)
             or self._check_x11_windows()  # A
@@ -462,6 +469,34 @@ class _ScreenShareMonitor(QThread):
             or self._check_pipewire_video_source()  # C
             or self._check_screen_capture_processes()  # E
         )
+
+    def _check_macos_capture(self) -> bool:
+        """macOS backup detection: scan the process list for active screen
+        recording / sharing helpers.
+
+        Catches the ``screencapture`` video recorder, QuickTime/OBS screen
+        recording, and ffmpeg avfoundation screen grabs.  Conferencing apps
+        (Zoom/Meet/Teams) don't expose a reliable process flag, but native
+        window exclusion already hides Ghost from them.
+        """
+        try:
+            r = subprocess.run(
+                ["ps", "-eo", "args"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+        except Exception:
+            return False
+        output = r.stdout.lower()
+        # Note: deliberately NOT matching bare "avfoundation" — Ghost's own
+        # audio capture runs ffmpeg with -f avfoundation and would self-trigger.
+        indicators = [
+            "screencapture -v",  # screencapture video recording
+            "screencapturekit",
+            "com.apple.screencapture",
+        ]
+        return any(ind in output for ind in indicators)
 
     def _check_x11_windows(self) -> bool:
         """A: scan X11 window titles for Chrome's screen-sharing banner."""
@@ -743,31 +778,48 @@ class GhostWindow(QMainWindow):
         self._context_label = QLabel("")
         self._context_label.setObjectName("context_label")
 
-        # Shield badge: green = LD_PRELOAD shield active
+        # Shield badge: green = LD_PRELOAD shield active (Linux only)
         self._shield_badge = QLabel("🛡️")
         self._shield_badge.setObjectName("badge")
         self._shield_badge.setStyleSheet("color:#555577; background:#111122; border-radius:3px;")
-        self._shield_badge.setToolTip(
-            "LD_PRELOAD screen-capture shield.\n"
-            "🛡️ ACTIVE (green) = browser launched with ghost_shield.so;\n"
-            "  your Ghost window is blanked from XGetImage captures.\n"
-            "🛡️ INACTIVE (grey) = shield .so available but no browser loaded\n"
-            "  with it yet.  Start browser via `--browser` or config.\n"
-            "🛡️ UNAVAILABLE (dark) = ghost_shield.so not built.\n"
-            '  Run setup.sh or: sudo apt install gcc libx11-dev libxext-dev"'
-            "  libxcomposite-dev && cd src && make"
-        )
+        if is_macos():
+            self._shield_badge.setToolTip(
+                "Screen-capture stealth (macOS).\n"
+                "Stealth is provided natively by the window's sharing type\n"
+                "(NSWindowSharingNone) — see the STEALTH badge.  The Linux\n"
+                "LD_PRELOAD shield does not apply on macOS."
+            )
+        else:
+            self._shield_badge.setToolTip(
+                "LD_PRELOAD screen-capture shield.\n"
+                "🛡️ ACTIVE (green) = browser launched with ghost_shield.so;\n"
+                "  your Ghost window is blanked from XGetImage captures.\n"
+                "🛡️ INACTIVE (grey) = shield .so available but no browser loaded\n"
+                "  with it yet.  Start browser via `--browser` or config.\n"
+                "🛡️ UNAVAILABLE (dark) = ghost_shield.so not built.\n"
+                '  Run setup.sh or: sudo apt install gcc libx11-dev libxext-dev"'
+                "  libxcomposite-dev && cd src && make"
+            )
 
-        # Stealth badge: green = bypass compositor active
+        # Stealth badge: green = capture exclusion active
         self._stealth_badge = QLabel("STEALTH")
         self._stealth_badge.setObjectName("badge")
         self._stealth_badge.setStyleSheet("color:#2a4a2a; background:#0d1f0d; border-radius:3px;")
-        self._stealth_badge.setToolTip(
-            "_NET_WM_BYPASS_COMPOSITOR (Layer 2).\n"
-            "Green ● = hardware overlay active (invisible to XGetImage).\n"
-            "Grey = bypass not available on this integrated GPU;\n"
-            "  Layers 1 (shield) and 3 (auto-hide) are your protection."
-        )
+        if is_macos():
+            self._stealth_badge.setToolTip(
+                "Native window exclusion (macOS).\n"
+                "Green ● = NSWindow.sharingType = none — the overlay is\n"
+                "  invisible to ScreenCaptureKit, QuickTime, Zoom, Meet, etc.\n"
+                "Grey = could not set sharing type (is pyobjc installed?);\n"
+                "  the auto-hide monitor remains as a backup."
+            )
+        else:
+            self._stealth_badge.setToolTip(
+                "_NET_WM_BYPASS_COMPOSITOR (Layer 2).\n"
+                "Green ● = hardware overlay active (invisible to XGetImage).\n"
+                "Grey = bypass not available on this integrated GPU;\n"
+                "  Layers 1 (shield) and 3 (auto-hide) are your protection."
+            )
 
         # Share badge: shown when auto-hide fires
         self._share_badge = QLabel("HIDDEN")
@@ -910,7 +962,12 @@ class GhostWindow(QMainWindow):
         Geometry is scaled by the display's device-pixel ratio so the blanked
         region lines up with the physical pixels a capture actually reads.
         Uses ShieldManager.write_bounds if available, otherwise writes directly.
+
+        No-op on macOS: there is no LD_PRELOAD shield reading the bounds file;
+        stealth is handled natively via the window's sharing type.
         """
+        if is_macos():
+            return
         try:
             if self.isVisible():
                 dpr = self._device_pixel_ratio()
@@ -933,8 +990,16 @@ class GhostWindow(QMainWindow):
             logger.debug("Failed to write shield bounds: %s", exc)
 
     def _apply_capture_exclusion(self) -> None:
-        """Set _NET_WM_BYPASS_COMPOSITOR via python-xlib (fallback: xprop)."""
-        ok = self._try_xlib_exclusion() or self._try_xprop_exclusion()
+        """Exclude the window from screen capture.
+
+        macOS: set the native ``NSWindow.sharingType`` (the whole-stack
+        replacement for the Linux shield).  X11: set
+        ``_NET_WM_BYPASS_COMPOSITOR`` via python-xlib (fallback: xprop).
+        """
+        if is_macos():
+            ok = self._apply_macos_stealth()
+        else:
+            ok = self._try_xlib_exclusion() or self._try_xprop_exclusion()
         badge = self._stealth_badge
         if ok:
             badge.setStyleSheet("color:#44aa44; background:#0d2a0d; border-radius:3px;")
@@ -942,6 +1007,38 @@ class GhostWindow(QMainWindow):
         else:
             badge.setStyleSheet("color:#2a4a2a; background:#0d1f0d; border-radius:3px;")
             badge.setText("STEALTH")
+
+    def _apply_macos_stealth(self) -> bool:
+        """Exclude the overlay from all screen capture/sharing on macOS.
+
+        Sets ``NSWindow.sharingType = NSWindowSharingNone`` (via PyObjC), which
+        hides the window from ScreenCaptureKit, QuickTime, Zoom, Meet, Teams,
+        etc.  Also sets a collection behavior that keeps it on all Spaces and
+        out of Mission Control / window cycling.  Returns True on success.
+        """
+        try:
+            import objc
+            from AppKit import (
+                NSWindowCollectionBehaviorCanJoinAllSpaces,
+                NSWindowCollectionBehaviorIgnoresCycle,
+                NSWindowCollectionBehaviorStationary,
+                NSWindowSharingNone,
+            )
+
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            ns_window = view.window()
+            if ns_window is None:
+                return False
+            ns_window.setSharingType_(NSWindowSharingNone)
+            ns_window.setCollectionBehavior_(
+                NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorStationary
+                | NSWindowCollectionBehaviorIgnoresCycle
+            )
+            return True
+        except Exception as exc:
+            logger.debug("macOS stealth (sharingType) failed: %s", exc)
+            return False
 
     def _try_xlib_exclusion(self) -> bool:
         try:

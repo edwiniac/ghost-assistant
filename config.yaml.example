@@ -22,11 +22,16 @@ ai:
     model: "claude-sonnet-4-20250514"
 
 audio:
-  # Audio capture backend: "auto", "pulseaudio", or "pipewire"
+  # Audio capture backend: "auto", "pulseaudio", "pipewire", or "coreaudio".
+  # "auto" picks PulseAudio/PipeWire on Linux and Core Audio on macOS.
   backend: "auto"
 
   # Seconds of audio to buffer before transcribing
   buffer_seconds: 7
+
+  # macOS only: name of the loopback audio device to capture system output
+  # from (substring match). Install BlackHole and route output through it.
+  device_name: "BlackHole"
 
 ui:
   opacity: 0.92

@@ -18,16 +18,27 @@ The overlay is **invisible to screen capture** via a three-layer defense strateg
 
 ## System Requirements
 
+**Linux**
 - **OS:** Linux with X11 (Ubuntu 22.04+, Debian 12+, Linux Mint 22, or compatible)
-- **Python:** 3.10 or higher
 - **Display:** X11 session (not Wayland)
 - **Audio:** PulseAudio, PipeWire, or PulseAudio-on-PipeWire (auto-detected)
 - **Tools:** `ffmpeg`, `pactl` (installed by `setup.sh`)
+
+**macOS**
+- **OS:** macOS 12+ (Apple Silicon or Intel)
+- **Audio:** [BlackHole](https://existential.audio/blackhole/) virtual device (system audio has no built-in loopback on macOS — see below)
+- **Tools:** `ffmpeg`, built-in `screencapture` (BlackHole + ffmpeg installed by `setup-macos.sh`)
+- **Permissions:** Screen Recording, Accessibility, and Input Monitoring
+
+**Both**
+- **Python:** 3.10 or higher
 - **AI API key:** OpenAI, Anthropic (Claude), or Google Gemini
 
 ---
 
 ## Quick Start
+
+**Linux**
 
 ```bash
 # 1. Clone the repository
@@ -44,6 +55,32 @@ nano config.yaml
 source .venv/bin/activate
 python -m src.main
 ```
+
+**macOS**
+
+```bash
+# 1. Clone and enter the repository
+git clone https://github.com/your-username/ghost-assistant.git
+cd ghost-assistant
+
+# 2. Run macOS setup (installs ffmpeg + BlackHole, creates venv)
+bash setup-macos.sh
+
+# 3. Route system audio so Ghost can hear the meeting (one-time):
+#    Audio MIDI Setup → Create Multi-Output Device → tick your speakers
+#    AND "BlackHole 2ch" → set it as the system output device.
+
+# 4. Edit config.yaml with your API keys, then launch
+cp config.yaml.example config.yaml && nano config.yaml
+source .venv/bin/activate
+python -m src.main
+```
+
+> **macOS stealth:** the overlay is excluded from screen capture natively via
+> `NSWindow.sharingType = none`, so it stays invisible to ScreenCaptureKit,
+> QuickTime, Zoom, Meet, and Teams without any `LD_PRELOAD` shield. Grant
+> Screen Recording, Accessibility, and Input Monitoring permissions when
+> prompted (screenshots + global hotkeys).
 
 Ghost appears as a subtle overlay on the right side of your screen. Start your meeting — Ghost listens and transcribes. Type questions or commands (like `summarize`) in the chat box.
 

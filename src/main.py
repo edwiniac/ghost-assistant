@@ -18,9 +18,9 @@ import yaml
 from PyQt6.QtWidgets import QApplication
 
 from src.ai_brain import AIBrain
-from src.audio_pipeline import AudioPipeline
+from src.audio_pipeline import DEFAULT_MACOS_AUDIO_DEVICE, AudioPipeline
 from src.logger import MeetingLogger
-from src.platform_detector import get_platform_info
+from src.platform_detector import get_platform_info, is_macos
 from src.shield_manager import ShieldManager
 from src.ui_shell import GhostWindow
 from src.vision_capture import VisionCapture
@@ -368,6 +368,7 @@ def main() -> None:
             api_key=ai_cfg["openai"]["api_key"],
             buffer_seconds=config["audio"]["buffer_seconds"],
             backend=config["audio"].get("backend", "auto"),
+            device_name=config["audio"].get("device_name", DEFAULT_MACOS_AUDIO_DEVICE),
             on_transcript=on_transcript,
             on_transcribing=on_transcribing,
         )
@@ -444,6 +445,12 @@ def main() -> None:
         logger.info("Hotkeys registered: Ctrl+Shift+{S,F,H,X,Q}")
     except Exception as e:
         logger.warning(f"Could not register hotkeys: {e}. Use the UI instead.")
+        if is_macos():
+            logger.warning(
+                "macOS: global hotkeys require permission. Grant Ghost (or your "
+                "terminal) access under System Settings → Privacy & Security → "
+                "Accessibility AND Input Monitoring, then restart."
+            )
 
     # ------------------------------------------------------------------
     # 11. Launch shielded browser (if configured)

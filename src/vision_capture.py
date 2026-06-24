@@ -1,7 +1,8 @@
 """
 Screenshot capture module for Ghost Assistant.
 Captures screenshots via X11-compatible tools (maim, scrot, or ImageMagick import)
-and prepares them as base64-encoded strings for LLM consumption.
+on Linux and the built-in ``screencapture`` tool on macOS, then prepares them
+as base64-encoded strings for LLM consumption.
 """
 
 import base64
@@ -10,12 +11,17 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 
 from PIL import Image
 
+from .platform_detector import is_macos
+
 logger = logging.getLogger(__name__)
+
+_DEFAULT_SAVE_DIR = os.path.join(tempfile.gettempdir(), "ghost_screenshots")
 
 
 @dataclass
@@ -32,12 +38,14 @@ class VisionCapture:
     Resizes large images and converts to base64 for LLM APIs.
     """
 
-    # Fallback order: maim (primary) → scrot → import (ImageMagick)
+    # Fallback order (Linux): maim (primary) → scrot → import (ImageMagick).
+    # macOS uses the built-in ``screencapture`` tool, preferred on Darwin.
     _TOOLS = ["maim", "scrot", "import"]
+    _MACOS_TOOLS = ["screencapture"]
 
     def __init__(
         self,
-        save_dir: str = "/tmp/ghost_screenshots",
+        save_dir: str = _DEFAULT_SAVE_DIR,
         max_dimension: int = 1920,
     ):
         self._save_dir = save_dir
@@ -49,6 +57,8 @@ class VisionCapture:
         self._tool = self._detect_tool()
         if self._tool:
             logger.info(f"Screenshot tool: {self._tool}")
+        elif is_macos():
+            logger.warning("No screenshot tool found — 'screencapture' should be built in.")
         else:
             logger.warning("No screenshot tool found (maim, scrot, import). Install maim.")
 
@@ -82,8 +92,10 @@ class VisionCapture:
     # ------------------------------------------------------------------
 
     def _detect_tool(self) -> str | None:
-        """Return the first available screenshot tool."""
-        for tool in self._TOOLS:
+        """Return the first available screenshot tool, preferring the
+        platform-native tool (``screencapture`` on macOS)."""
+        candidates = self._MACOS_TOOLS + self._TOOLS if is_macos() else self._TOOLS
+        for tool in candidates:
             if shutil.which(tool):
                 return tool
         return None
@@ -149,6 +161,11 @@ class VisionCapture:
             if region:
                 return ["import", filepath]
             return ["import", "-window", "root", filepath]
+        elif tool == "screencapture":
+            # -x mutes the shutter sound; -i opens interactive selection.
+            if region:
+                return ["screencapture", "-x", "-i", filepath]
+            return ["screencapture", "-x", filepath]
         raise ValueError(f"Unknown screenshot tool: {tool}")
 
     def _process_image(self, filepath: str) -> str:

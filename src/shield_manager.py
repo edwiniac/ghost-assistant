@@ -28,6 +28,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .platform_detector import is_macos
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -153,7 +155,14 @@ class ShieldManager:
     # ------------------------------------------------------------------
 
     def is_built(self) -> bool:
-        """Return True if ghost_shield.so exists and is a valid ELF shared object."""
+        """Return True if ghost_shield.so exists and is a valid ELF shared object.
+
+        The LD_PRELOAD shield is Linux/X11-only; on macOS stealth is provided
+        natively by the window's sharing type (see ui_shell), so this is always
+        False on Darwin.
+        """
+        if is_macos():
+            return False
         if not self._so_path.is_file():
             return False
         try:
@@ -243,6 +252,10 @@ class ShieldManager:
         Returns:
             ``True`` if the .so is ready to use.
         """
+        if is_macos():
+            # No LD_PRELOAD shield on macOS — native window exclusion is used.
+            logger.info("macOS: skipping ghost_shield.so build (native stealth in use).")
+            return False
         if self.is_built():
             return True
         if not self._source_path.is_file():
@@ -369,7 +382,10 @@ class ShieldManager:
         the shield is operational.
 
         Note: requires read access to ``/proc/*/maps`` (no root needed).
+        On macOS there is no LD_PRELOAD shield, so this is always False.
         """
+        if is_macos():
+            return False
         so = str(self._so_path)
         # Expand the glob in Python and pass the file list as argv — no shell,
         # so the .so path can never be interpreted as a shell command.

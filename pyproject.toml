@@ -10,13 +10,14 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Ghost Assistant contributors" }]
-keywords = ["meeting", "ai", "overlay", "transcription", "whisper", "stealth", "x11"]
+keywords = ["meeting", "ai", "overlay", "transcription", "whisper", "stealth", "x11", "macos"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: X11 Applications :: Qt",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -32,7 +33,10 @@ dependencies = [
     "anthropic>=0.30.0,<1.0.0",
     "pyyaml>=6.0,<7.0",
     "pynput>=1.7.6,<2.0.0",
-    "python-xlib>=0.33,<1.0",
+    # X11 bindings — Linux only (RECORD monitor + _NET_WM_BYPASS_COMPOSITOR).
+    "python-xlib>=0.33,<1.0; sys_platform == 'linux'",
+    # macOS native bindings — window sharing-type exclusion (AppKit + objc).
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
@@ -106,7 +110,15 @@ files = ["src"]
 # plain dict message payloads to them adds noise without catching real bugs in
 # our own logic, which is what we want mypy to focus on.
 [[tool.mypy.overrides]]
-module = ["anthropic.*", "openai.*", "google.*", "Xlib.*", "pynput.*"]
+module = [
+    "anthropic.*",
+    "openai.*",
+    "google.*",
+    "Xlib.*",
+    "pynput.*",
+    "objc.*",
+    "AppKit.*",
+]
 follow_imports = "skip"
 follow_imports_for_stubs = true
 ignore_missing_imports = true

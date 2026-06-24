@@ -8,6 +8,8 @@ Supported backends (auto-detected at init):
   - PulseAudio (native)      → ``ffmpeg -f pulse``
   - PipeWire (native)        → ``pw-cat --record``
   - PulseAudio-on-PipeWire   → ``ffmpeg -f pulse`` (compat layer)
+  - Core Audio (macOS)       → ``ffmpeg -f avfoundation`` from a loopback
+                               device (BlackHole)
 
 Design — raw PCM pipeline
 --------------------------
@@ -37,7 +39,16 @@ from enum import Enum
 
 import openai
 
+from .platform_detector import (
+    find_loopback_audio_device,
+    is_macos,
+    list_avfoundation_audio_devices,
+)
+
 logger = logging.getLogger(__name__)
+
+# Default macOS loopback audio device name (overridable via config).
+DEFAULT_MACOS_AUDIO_DEVICE = "BlackHole"
 
 # ---------------------------------------------------------------------------
 # PCM stream constants  (must match the capture backend flags)
@@ -65,6 +76,7 @@ class AudioBackend(Enum):
     PULSEAUDIO = "pulseaudio"
     PIPEWIRE = "pipewire"
     PULSEAUDIO_ON_PIPEWIRE = "pulseaudio-on-pipewire"
+    COREAUDIO = "coreaudio"  # macOS — ffmpeg avfoundation loopback capture
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +130,14 @@ def detect_audio_backend() -> AudioBackend:
     2. ``pw-cli info`` → check if PipeWire daemon is responding
     3. ``pactl info`` → pure PulseAudio
     4. Fall back to PulseAudio if pactl exists on PATH
+
+    On macOS the audio subsystem is always Core Audio; we capture system
+    output through an ffmpeg avfoundation loopback device (BlackHole).
     """
+    if is_macos():
+        logger.info("Audio backend: Core Audio (macOS, ffmpeg avfoundation)")
+        return AudioBackend.COREAUDIO
+
     # Check for PulseAudio-on-PipeWire via pactl
     try:
         result = subprocess.run(
@@ -207,11 +226,14 @@ class AudioPipeline:
         backend: str = "auto",
         on_transcript: Callable[[str], None] | None = None,
         on_transcribing: Callable[[], None] | None = None,
+        device_name: str = DEFAULT_MACOS_AUDIO_DEVICE,
     ):
         self._api_key = api_key
         self._buffer_seconds = buffer_seconds
         self._on_transcript = on_transcript
         self._on_transcribing = on_transcribing
+        # macOS: name of the avfoundation loopback device to capture from.
+        self._device_name = device_name
 
         # Resolve backend
         if backend == "auto":
@@ -335,7 +357,13 @@ class AudioPipeline:
         Uses ``pactl`` (works for PulseAudio, PulseAudio-on-PipeWire,
         and PipeWire-with-pulse-compat).  When pactl is unavailable
         (pure PipeWire), uses ``pw-cli`` to discover the monitor node.
+
+        On macOS (Core Audio) the "monitor source" is the avfoundation
+        input specifier ``":<index>"`` of the loopback device.
         """
+        if self._backend == AudioBackend.COREAUDIO:
+            return self._find_avfoundation_input()
+
         # Primary path: pactl (covers PA, PA-on-PW, PW-with-compat)
         try:
             result = subprocess.run(
@@ -413,6 +441,37 @@ class AudioPipeline:
 
         return None
 
+    def _find_avfoundation_input(self) -> str:
+        """Resolve the avfoundation input specifier for the macOS loopback device.
+
+        Returns ``":<index>"`` (video=none, audio=<index>) for the configured
+        device name, preferring an exact-ish name match and falling back to any
+        recognised loopback device (BlackHole/Loopback/Soundflower).
+        """
+        devices = list_avfoundation_audio_devices()
+
+        # 1. Match the configured device name (case-insensitive substring).
+        target = self._device_name.lower()
+        for idx, name in devices:
+            if target in name.lower():
+                logger.info("macOS audio capture device: [%d] %s", idx, name)
+                return f":{idx}"
+
+        # 2. Fall back to any known loopback device.
+        loopback = find_loopback_audio_device(devices)
+        if loopback is not None:
+            idx, name = loopback
+            logger.info("macOS audio capture device (fallback loopback): [%d] %s", idx, name)
+            return f":{idx}"
+
+        raise RuntimeError(
+            f"No avfoundation loopback audio device matching '{self._device_name}' found.\n"
+            "Install BlackHole and route system output to it:\n"
+            "  brew install blackhole-2ch\n"
+            "Then create a Multi-Output Device (Audio MIDI Setup) that includes "
+            "both your speakers and BlackHole, and select it as the system output."
+        )
+
     # ------------------------------------------------------------------
     # Capture subprocess (dispatched by backend)
     # ------------------------------------------------------------------
@@ -420,8 +479,12 @@ class AudioPipeline:
     def _start_capture(self, monitor_source: str) -> subprocess.Popen:
         """Launch the appropriate capture subprocess for the current backend.
 
-        Routes to ``_start_pulse_capture`` or ``_start_pipewire_capture``.
+        Routes to ``_start_pulse_capture``, ``_start_pipewire_capture``, or
+        ``_start_avfoundation_capture`` (macOS).
         """
+        if self._backend == AudioBackend.COREAUDIO:
+            return self._start_avfoundation_capture(monitor_source)
+
         if self._backend == AudioBackend.PIPEWIRE and _check_pipewire_tools():
             try:
                 return self._start_pipewire_capture(monitor_source)
@@ -505,6 +568,37 @@ class AudioPipeline:
             )
 
         logger.debug("Starting PipeWire capture: %s", " ".join(cmd))
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _start_avfoundation_capture(self, monitor_source: str) -> subprocess.Popen:
+        """Launch ffmpeg capturing system audio on macOS via avfoundation.
+
+        ``monitor_source`` is the avfoundation input specifier ``":<index>"``
+        produced by :meth:`_find_avfoundation_input`.  Output format is the
+        same raw 16-bit LE mono PCM as the other backends.
+        """
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "avfoundation",
+            "-i",
+            monitor_source,
+            "-ac",
+            str(CHANNELS),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-f",
+            "s16le",  # raw PCM — no RIFF/WAV wrapper
+            "pipe:1",
+            "-loglevel",
+            "quiet",
+        ]
+        logger.debug("Starting avfoundation capture: %s", " ".join(cmd))
         return subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
