@@ -2,10 +2,10 @@
 # Runtime dependencies live in requirements.txt (kept in sync with pyproject.toml).
 -r requirements.txt
 
-pytest>=7.0.0,<9.0.0
-pytest-asyncio>=0.21.0,<1.0.0
+pytest>=7.0.0,<10.0.0
+pytest-asyncio>=0.21.0,<2.0.0
 pytest-qt>=4.2.0,<5.0.0
-pytest-cov>=4.1.0,<7.0.0
+pytest-cov>=4.1.0,<8.0.0
 ruff>=0.5.0
 mypy>=1.8.0
 pip-audit>=2.7.0
